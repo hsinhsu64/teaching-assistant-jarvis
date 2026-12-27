@@ -1,4 +1,6 @@
+import json
 import threading
+import time
 
 import pytest
 
@@ -1262,3 +1264,199 @@ def test_oe_deck_answer_not_saved_as_card(deck_state):
     jr.wait_answer(jr.ask("q", "openevidence", []))
     jr.wait_idle()
     assert oe_ans.card_file == ""
+
+
+# ---- 病例討論：讀簡報建議提問 ----
+
+def suggested(page=2):
+    return {"points": [{"page": page, "stage": "differential", "question": "請寫下前 3 個鑑別診斷",
+                        "key_points": [{"text_zh": "重點", "quote": QUOTE, "page": 2}],
+                        "followups": ["還缺什麼？"], "answer_terms": ["SRNS"]}]}
+
+
+@pytest.fixture
+def case_on(deck_state):
+    deck_state.cases.set_enabled(True)
+    deck_state.ocr_progress = {"done": 0, "total": 0}
+    return deck_state
+
+
+def test_suggest_case_fills_drafts(case_on):
+    llm = FakeLLM(suggested())
+    jr = runner(case_on, llm)
+    jr.suggest_case()
+    jr.wait_idle()
+    d = case_on.cases
+    assert [p.page for p in d.drafts] == [2] and d.job is None and d.points == []  # 沒有自動核准
+    assert d.drafts[0].warnings == ["第 2 頁已出現「SRNS」"]
+    assert d.notes == ["要求 3–5 個提問，通過核對 1 個"] and llm.calls[0]["model"] == case_on.config.model_quiz
+
+
+def test_suggest_case_needs_the_switch_and_a_deck(deck_state, state_factory):
+    jr = runner(deck_state, FakeLLM(suggested()))
+    with pytest.raises(RuntimeError, match="病例討論沒有打開"):
+        jr.suggest_case()
+
+
+def test_suggest_case_sends_a_deck_with_identifiers_masked(state_factory, make_pdf):
+    st = state_factory()
+    st.open_deck(make_pdf(["Intro " * 5, QUOTE + " for SRNS.", "MRN 1234567 labs"], folder=st.config.folder("簡報"), name="P.pdf"))
+    st.cases.set_enabled(True)
+    st.ocr_progress = {"done": 1, "total": 1}
+    st.page_ocr = {0: "病歷號 7654321"}  # 圖片裡抄出來的字也一樣
+    llm = FakeLLM(suggested())
+    jr = runner(st, llm)
+    jr.suggest_case()
+    jr.wait_idle()
+    prompt = llm.calls[0]["prompt"]
+    assert "1234567" not in prompt and "7654321" not in prompt and "〔病歷號" in prompt and "labs" in prompt
+    assert len(st.cases.drafts) == 1 and not any("識別資訊" in n for n in st.cases.notes)
+
+
+def test_suggest_case_waits_for_ocr(case_on):
+    case_on.ocr_progress = {"done": 0, "total": 1}
+    llm = FakeLLM(suggested())
+    jr = runner(case_on, llm)
+    jr.suggest_case()
+    time.sleep(0.3)
+    assert llm.calls == []
+    case_on.page_ocr = {0: "pH 7.52 HCO3 38"}
+    case_on.ocr_progress = {"done": 1, "total": 1}
+    jr.wait_idle()
+    assert "pH 7.52 HCO3 38" in llm.calls[0]["prompt"]
+
+
+def test_suggest_case_does_not_wait_forever_for_ocr(case_on):
+    case_on.ocr_progress = {"done": 0, "total": 1}
+    llm = FakeLLM(suggested())
+    jr = runner(case_on, llm)
+    jr.suggest_case(ocr_wait=0.2)
+    jr.wait_idle()
+    assert len(llm.calls) == 1 and case_on.cases.drafts
+
+
+def test_suggest_case_notes_unread_images(case_on):
+    case_on.ocr_progress, case_on.ocr_confirm = None, {"pages": [2]}  # 主持人還沒確認圖片
+    jr = runner(case_on, FakeLLM(suggested()))
+    jr.suggest_case()
+    jr.wait_idle(5)
+    assert case_on.cases.drafts and "第 2 頁的圖片還沒辨識，建議沒有用到" in case_on.cases.notes
+
+
+def test_suggest_case_keeps_drafts_unless_replace(case_on):
+    pid = case_on.cases.add_draft(1, "summary")
+    llm = FakeLLM(suggested())
+    jr = runner(case_on, llm)
+    with pytest.raises(RuntimeError, match="還有沒核准的草稿"):
+        jr.suggest_case()
+    assert llm.calls == [] and case_on.cases.job is None
+    jr.suggest_case(replace=True)
+    jr.wait_idle()
+    assert [p.page for p in case_on.cases.drafts] == [2] and case_on.cases.drafts[0].id != pid
+
+
+def test_suggest_case_keeps_drafts_added_while_waiting(case_on):
+    """建議還沒回來時老師自己加的草稿，不能被建議蓋掉。"""
+    llm = Blocking(suggested())
+    jr = runner(case_on, llm)
+    job = jr.suggest_case()
+    assert llm.started.wait(5)
+    assert case_on.snapshot("host")["cases"]["job"]["id"] == job  # 畫面顯示「讀簡報中」
+    mine = case_on.cases.add_draft(3, "plan")
+    llm.go.set()
+    jr.wait_idle()
+    assert [p.page for p in case_on.cases.drafts] == [2, 3] and case_on.cases.drafts[1].id == mine
+
+
+def test_suggest_case_failure_keeps_drafts(case_on):
+    pid = case_on.cases.add_draft(1, "summary")
+    jr = runner(case_on, FakeLLM(exc=LLMError("沒有設定 Gemini 金鑰")))
+    jr.suggest_case(replace=True)
+    jr.wait_idle()
+    assert [p.id for p in case_on.cases.drafts] == [pid] and case_on.cases.job is None
+    assert case_on.cases.notes == ["建議提問失敗：沒有設定 Gemini 金鑰"]
+
+
+def test_suggest_case_with_nothing_usable_keeps_drafts(case_on):
+    pid = case_on.cases.add_draft(1, "summary")
+    jr = runner(case_on, FakeLLM({"points": []}))
+    jr.suggest_case(replace=True)
+    jr.wait_idle()
+    assert [p.id for p in case_on.cases.drafts] == [pid]
+    assert case_on.cases.notes == ["要求 3–5 個提問，通過核對 0 個"]
+
+
+class Blocking:
+    """等測試放行才回答：模擬 AI 回來得很慢。"""
+    def __init__(self, resp):
+        self.resp, self.started, self.go = resp, threading.Event(), threading.Event()
+
+    def generate_json(self, *a, **k):
+        self.started.set()
+        self.go.wait(5)
+        return self.resp
+
+
+def test_suggest_case_dropped_when_deck_changed(case_on, make_pdf):
+    llm = Blocking(suggested())
+    jr = runner(case_on, llm)
+    jr.suggest_case()
+    assert llm.started.wait(5)
+    case_on.open_deck(make_pdf(["Other " * 5, QUOTE], folder=case_on.config.folder("簡報"), name="Other.pdf"))
+    llm.go.set()
+    jr.wait_idle()
+    assert case_on.cases.drafts == [] and case_on.cases.notes == []
+
+
+def test_suggest_case_dropped_when_deck_reloaded(case_on):
+    llm = Blocking(suggested())
+    jr = runner(case_on, llm)
+    jr.suggest_case()
+    assert llm.started.wait(5)
+    case_on.reload_deck()
+    llm.go.set()
+    jr.wait_idle()
+    assert case_on.cases.drafts == [] and case_on.cases.job is None
+    assert case_on.cases.notes == ["簡報剛更新過，請再按一次建議提問"]
+
+
+def test_suggest_case_dropped_when_turned_off(case_on):
+    llm = Blocking(suggested())
+    jr = runner(case_on, llm)
+    jr.suggest_case()
+    assert llm.started.wait(5)
+    case_on.cases.set_enabled(False)
+    llm.go.set()
+    jr.wait_idle()
+    case_on.cases.set_enabled(True)
+    assert case_on.cases.drafts == []
+
+
+def test_suggest_case_is_logged_without_content(case_on, tmp_path):
+    from xiaoshen import eventlog
+
+    eventlog.configure(tmp_path / "log")
+    try:
+        jr = runner(case_on, FakeLLM(suggested()))
+        jr.suggest_case()
+        jr.wait_idle()
+    finally:
+        eventlog.configure(None)
+    rows = [json.loads(l) for f in (tmp_path / "log").glob("*.jsonl") for l in f.read_text(encoding="utf-8").splitlines()]
+    row = next(r for r in rows if r["event"] == "case_suggest")
+    assert set(row) == {"ts", "event", "status", "points", "seconds"} and (row["status"], row["points"]) == ("ok", 1)
+
+
+# ---- 病例討論：查文獻 ----
+
+def test_literature_answer_during_a_question_is_noted(deck_state):
+    from fakes import ask_case
+    from xiaoshen.answering import Answer
+
+    deck_state.play(deck_state.deck.path)
+    ask_case(deck_state)
+    jr = runner(deck_state, FakeLLM({}))
+    for route in ("deck", "pubmed"):
+        deck_state.answer_job = {"id": route}
+        jr._commit_answer(route, Answer(route, f"{route} 的問題", route, "answered"))
+    assert [x["question"] for x in deck_state.cases.session.lookups] == ["pubmed 的問題"]

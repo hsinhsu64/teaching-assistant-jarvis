@@ -63,6 +63,59 @@ class PhoneEnabledBody(BaseModel):
     enabled: bool
 
 
+class OcrConfirmBody(BaseModel):
+    version: str
+
+
+class DeckMaskBody(BaseModel):
+    key: str
+    names: list[str] = []
+    off: list[str] = []
+
+
+class CaseAddBody(BaseModel):
+    page: int
+    stage: str
+
+
+class CaseKeyPoint(BaseModel):
+    text: str
+    page: int | None = None
+    quote: str = ""
+
+
+class CaseSuggestBody(BaseModel):
+    replace: bool = False
+
+
+class CaseAskBody(BaseModel):
+    id: str | None = None  # 沒給：目前這一頁的提問
+
+
+class CaseEndBody(BaseModel):
+    next: bool = False
+
+
+class CaseFollowupBody(BaseModel):
+    text: str
+    shown: bool
+
+
+class CasePointsBody(BaseModel):
+    shown: bool
+
+
+class CaseUpdateBody(BaseModel):
+    """只改有給的欄位。"""
+    id: str
+    page: int | None = None
+    stage: str | None = None
+    question: str | None = None
+    key_points: list[CaseKeyPoint] | None = None
+    followups: list[str] | None = None
+    answer_terms: list[str] | None = None
+
+
 class TeacherBody(BaseModel):
     id: str
 
@@ -279,6 +332,35 @@ def create_control_app(state: AppState, hub: Hub, jobs: "JobRunner | None" = Non
         eventlog.log("oe_recheck", level=result.level)
         return result.to_dict()
 
+    @app.post("/api/ocr/confirm")
+    def ocr_confirm(body: OcrConfirmBody):
+        """主持人確認這份簡報的圖片可以送出辨識（version 是畫面上那一份）。"""
+        ok = state.confirm_ocr(body.version)
+        if ok:
+            eventlog.log("ocr_confirm")
+        return {"ok": ok}
+
+    # 簡報遮蔽（含病人原文）：gateway 不給主持人手機
+
+    @app.get("/api/deck-mask")
+    def deck_mask():
+        return state.masks.host_view()
+
+    @app.post("/api/deck-mask")
+    def deck_mask_confirm(body: DeckMaskBody):
+        try:
+            state.masks.confirm(body.key, body.names, body.off)
+        except (LookupError, ValueError) as e:
+            return {"ok": False, "message": str(e)}
+        return {"ok": True, "message": ""}
+
+    @app.post("/api/deck-mask/preview")
+    def deck_mask_preview(body: DeckMaskBody):
+        try:
+            return {"ok": True, "message": "", "pages": state.masks.preview(body.key, body.names, body.off)}
+        except (LookupError, ValueError) as e:
+            return {"ok": False, "message": str(e), "pages": []}
+
     @app.post("/api/phone/control-enabled")
     def phone_control_enabled(body: PhoneEnabledBody):
         with state.lock:
@@ -294,6 +376,82 @@ def create_control_app(state: AppState, hub: Hub, jobs: "JobRunner | None" = Non
         state._changed()
         eventlog.log("phone_search_enabled", enabled=body.enabled)
         return {"enabled": state.phone_search_enabled}
+
+    # ---- 病例討論（只在控制 app） ----
+
+    def case_do(action, *args, **kwargs):
+        """CaseDesk 的錯誤轉成狀態碼：找不到 404、現在不能做 409、內容不對 422。"""
+        try:
+            return action(*args, **kwargs)
+        except LookupError as e:
+            raise HTTPException(404, str(e))
+        except RuntimeError as e:
+            raise HTTPException(409, str(e))
+        except ValueError as e:
+            raise HTTPException(422, str(e))
+
+    @app.post("/api/case/enabled")
+    def case_enabled(body: PhoneEnabledBody):
+        state.cases.set_enabled(body.enabled)
+        eventlog.log("case_enabled", enabled=body.enabled)
+        return {"enabled": state.cases.enabled}
+
+    @app.post("/api/case/suggest")
+    def case_suggest(body: CaseSuggestBody):
+        return {"job": case_do(need_jobs().suggest_case, body.replace)}
+
+    @app.post("/api/case/drafts/add")
+    def case_draft_add(body: CaseAddBody):
+        return {"id": case_do(state.cases.add_draft, body.page, body.stage)}
+
+    @app.post("/api/case/drafts/update")
+    def case_draft_update(body: CaseUpdateBody):
+        fields = {k: v for k, v in body.model_dump(exclude={"id"}).items() if v is not None}
+        case_do(state.cases.update_draft, body.id, **fields)
+        return {"ok": True}
+
+    @app.post("/api/case/drafts/remove")
+    def case_draft_remove(body: DraftBody):
+        case_do(state.cases.remove_draft, body.id)
+        return {"ok": True}
+
+    @app.post("/api/case/drafts/edit")
+    def case_drafts_edit():
+        case_do(state.cases.edit_approved)
+        return {"ok": True}
+
+    @app.post("/api/case/approve")
+    def case_approve():
+        problems = case_do(state.cases.approve)
+        if problems:
+            return JSONResponse({"problems": problems}, status_code=422)
+        eventlog.log("case_approve", points=len(state.cases.points))
+        return {"ok": True}
+
+    @app.post("/api/case/ask")
+    def case_ask(body: CaseAskBody | None = None):
+        case_do(state.cases.ask, body.id if body else None)
+        return {"ok": True}
+
+    @app.post("/api/case/followup")
+    def case_followup(body: CaseFollowupBody):
+        phi = case_do(state.cases.show_followup if body.shown else state.cases.hide_followup, body.text) or []
+        return {"ok": not phi, "phi": phi}
+
+    @app.post("/api/case/points")
+    def case_points(body: CasePointsBody):
+        case_do(state.cases.show_key_points, body.shown)
+        return {"ok": True}
+
+    @app.post("/api/case/show")
+    def case_show():
+        case_do(state.cases.show)
+        return {"ok": True}
+
+    @app.post("/api/case/end")
+    def case_end(body: CaseEndBody):
+        state.cases.end(next_page=body.next)
+        return {"ok": True}
 
     @app.post("/api/teacher/show")
     def teacher_show(body: TeacherBody):
@@ -469,6 +627,7 @@ def create_control_app(state: AppState, hub: Hub, jobs: "JobRunner | None" = Non
     @app.post("/api/nav")
     async def nav(body: NavBody):
         before = state.page + 1
+        state.cases.notice = ""
         if body.action == "next":
             state.next()
         elif body.action == "prev":
@@ -1050,9 +1209,8 @@ def create_phone_app(state: AppState, jobs: "JobRunner | None" = None) -> FastAP
     @app.get("/api/phone/state")
     def phone_state(t: str = "", cid: str = ""):
         check_token(t)
-        if state.run is None:
-            return {"run": None}
-        return {"run": state.run.view_for_phone(cid)}
+        run = state.run
+        return {"run": run.view_for_phone(cid) if run is not None else None}
 
     @app.post("/api/phone/wake")
     def phone_wake(body: TokenBody):

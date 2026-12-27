@@ -136,7 +136,9 @@ class VoiceSession:
             return
         for hit in self.detector.feed(to_float(block)):
             if hit in (NEXT, PREV):
-                if self.state.presenting:  # 主畫面上說「下一頁」「上一頁」不動作（§6.0）
+                if self.state.cases.is_open():  # 病例討論提問中：只有主持人能翻頁
+                    self.state.cases.page_blocked("kws")
+                elif self.state.presenting:  # 主畫面上說「下一頁」「上一頁」不動作（§6.0）
                     before = self.state.page + 1
                     self.state.next() if hit == NEXT else self.state.prev()
                     eventlog.log("page", source="kws", word=hit, before=before, after=self.state.page + 1)

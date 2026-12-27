@@ -230,6 +230,16 @@ RESULTS_REPLY = {
 DRAFTS_BUSY = {"status": "refused", "message": "主持人畫面已有題目草稿或正在出題，請主持人先處理"}
 
 
+# 病例討論提問進行中的規則：翻頁與播放只給主持人；也不回答簡報內容。其他工具照常。
+CASE_PAGE_TOOLS = {"next_page", "prev_page", "goto_page"}
+CASE_HOST_TOOLS = {"play_deck", "end_deck", "close_source", "summarize_papers", "summarize_source"}
+DECK_ROUTES = ("deck", "page")
+
+
+def _case_refused(message: str) -> dict:
+    return {"status": "refused", "message": f"提問進行中，{message}"}
+
+
 class VoiceTools:
     def __init__(self, state: AppState, jobs: JobRunner, library: Library, viewer=None):
         self.state = state
@@ -301,13 +311,28 @@ class VoiceTools:
             if handler is None or call.name.startswith("_"):
                 result = {"status": "error", "message": f"{persona.current().display_name}暫時無法處理"}
             else:
-                result = handler(**call.args)
+                result = self._case_gate(call.name) or handler(**call.args)
         except Exception:
             result = {"status": "error", "message": f"{persona.current().display_name}暫時無法處理"}
         extra = {"args": call.args} if call.name in PAGE_LOG_ARGS else {}
         eventlog.log("tool", name=call.name, status=result.get("status"),
                      **({"page": result["page"]} if "page" in result else {}), **extra)
         return result
+
+    def _case_gate(self, name: str) -> dict | None:
+        """病例討論提問進行中，這個工具能不能用；不能用時回傳要說的話。"""
+        cases = self.state.cases
+        if not cases.is_open():
+            return None
+        if name in CASE_PAGE_TOOLS:
+            cases.page_blocked("voice")
+            return _case_refused("請主持人翻頁")
+        if name in CASE_HOST_TOOLS:
+            return _case_refused("請主持人操作")
+        ans = self.state.answer
+        if name in ("show_source", "read_answer") and ans is not None and ans.route in DECK_ROUTES:
+            return _case_refused("先不回答簡報內容")
+        return None
 
     def _ask(self, question: str, source: str = "openevidence", reference_name: str = "",
              confirmed: bool = False) -> dict:
@@ -321,6 +346,8 @@ class VoiceTools:
                 source = "deck"
             elif results_intent(question) and self.state.results_base is not None:
                 return self._ask_results(question)
+        if source in DECK_ROUTES and self.state.cases.is_open():  # 答案可能在後面幾頁
+            return _case_refused("先不回答簡報內容")
         refs, early = self._resolve_refs(source, reference_name)
         if early:
             return early
@@ -341,6 +368,9 @@ class VoiceTools:
             note = ans.fallback_note
             if ans.oe_deck:
                 status = ans.oe_play or "oe_playing"
+                if status != "oe_playing" and self.state.cases.is_open():  # 這時語音不能播放：不要問「要播放嗎」
+                    said = "OpenEvidence 的結果好了，請主持人按播放"
+                    return {"status": "answered", "message": f"{note}，{said}" if note else said}
                 said = OE_PLAY_MESSAGE.get(status, f"OpenEvidence 的結果已投影，共 {ans.oe_pages} 頁")
                 return {"status": status if status != "oe_playing" else "answered",
                         "message": f"{note}，{said}" if note else said}
@@ -373,6 +403,9 @@ class VoiceTools:
     def _summarize_papers(self, numbers: list | None = None) -> dict:
         """摘要列出的文獻：一次只做 1 篇，做成 OE 樣式的摘要簡報；立刻回答、背景整理，好了自動播放。
         篇號以使用者這一輪說的話為準（實機：模型只填了第一篇），模型填的補在後面。"""
+        gate = self._case_gate("summarize_papers")  # 也會從 _ask、_ask_results 轉過來
+        if gate:
+            return gate
         if self._phi_blocked():
             return self._alert()
         base = self.state.results_base

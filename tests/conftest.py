@@ -123,3 +123,13 @@ def _reset_persona():
     set_persona(Persona())
     set_wake_word("賈維斯")
     yield
+
+
+@pytest.fixture(autouse=True)
+def deck_mask_confirmed(request, monkeypatch):
+    """多數測試不在意遮蔽確認：當作主持人已經按過。test_mask 開頭的檔案用真的流程。"""
+    if request.module.__name__.rpartition(".")[2].startswith("test_mask"):
+        return
+    from xiaoshen.mask_desk import MaskDesk
+
+    monkeypatch.setattr(MaskDesk, "confirmed", lambda self, deck=None: True)

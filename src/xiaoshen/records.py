@@ -23,3 +23,15 @@ def save_record(folder: Path, deck_name: str, run: QuizRun) -> Path:
     }
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     return path
+
+
+def save_case_record(folder: Path, deck_name: str, data: dict) -> Path:
+    """病例討論每次提問結束時存一個檔（內容由 CaseSession.record() 決定：沒有學員原文）。"""
+    folder.mkdir(parents=True, exist_ok=True)
+    stem = f"{datetime.now():%Y-%m-%d_%H%M%S}_{deck_name}_case"
+    path, n = folder / f"{stem}.json", 1
+    while path.exists():
+        n += 1
+        path = folder / f"{stem}_{n}.json"
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    return path

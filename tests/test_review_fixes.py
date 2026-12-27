@@ -103,8 +103,6 @@ def test_library_refresh_reuses_unchanged_files(tmp_path, make_pdf, monkeypatch)
 
 @pytest.mark.parametrize("text", [
     "家長電話 0912 345 678",
-    "生日 2019 年 5 月 3 日",
-    "生日 2019 / 05 / 03",
     "bed 12 的孩子",
     "the kid in 12 bed",
     "chart no 654321",

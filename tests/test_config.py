@@ -118,3 +118,9 @@ def test_wards_configure_rules_and_whisper_hotwords(tmp_path):
         Config()
     assert find_phi("今天要報是芭比152") == []
     assert Config().whisper_hotwords() == ""
+
+
+def test_no_model_setting_for_grouping_replies():
+    from xiaoshen.config import Config
+
+    assert not hasattr(Config(), "model_case")  # 學員口頭回答，沒有回覆要歸類

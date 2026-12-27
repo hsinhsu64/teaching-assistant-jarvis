@@ -12,13 +12,14 @@ if (PHONE_HOST) document.body.classList.add("phone-host");
 let hostPhoneTimer = null;
 
 async function loadDecks(currentName) {
+  deckListLoaded = true;
   const res = await fetch("/api/decks");
   const decks = await res.json();
-  const sel = $("decks");
-  sel.innerHTML = decks.length
-    ? decks.map((d) => `<option value="${esc(d.path)}"${d.name === currentName ? " selected" : ""}>${esc(d.name)}</option>`).join("")
-    : `<option value="">（簡報資料夾內沒有 PDF）</option>`;
-  deckListLoaded = true;
+  const known = decks.some((d) => d.name === currentName);
+  // 還沒開簡報，或開著的不在清單裡（例如整理出來的摘要簡報）：第一列只是說明，不能選
+  const first = !decks.length && !currentName ? "（簡報資料夾內沒有 PDF）" : !currentName ? "（請選擇簡報）" : known ? "" : currentName;
+  $("decks").innerHTML = (first ? `<option value="" selected>${esc(first)}</option>` : "")
+    + decks.map((d) => `<option value="${esc(d.path)}"${d.name === currentName ? " selected" : ""}>${esc(d.name)}</option>`).join("");
 }
 
 // 開機自我檢查（左欄最上面，和「設定與工具」一樣用箭頭收合）：結果一出來先全部列出，
@@ -81,11 +82,114 @@ function renderPresent(s) {
     ? `「${conv.name}」要先轉成 PDF，需要一段時間，好了會自動${conv.play ? "播放" : "打開"}…` : "";
 }
 
+// 新簡報的圖片先確認再送辨識。按鈕送出畫面上那一份的版本：簡報已經換了就不算
+function renderOcrConfirm(s) {
+  const c = s.deck && s.ocr_confirm;
+  const key = c ? `${s.deck.version}|${c.pages.join()}` : "";
+  const box = $("ocrConfirm");
+  if (box.dataset.key === key) return;
+  box.dataset.key = key;
+  box.className = c ? "draft" : "";
+  box.innerHTML = c ? `第 ${c.pages.map(esc).join("、")} 頁以圖片為主，確認已遮住姓名與病歷號後按
+    <button id="ocrGo" class="secondary">辨識圖片</button>
+    <div class="src">沒按之前，${esc(appName())}讀不到圖片裡的字，其他功能照常</div>` : "";
+  if (c) $("ocrGo").onclick = () => postJSON("/api/ocr/confirm", { version: s.deck.version });
+}
+
+// 簡報文字送給 AI 之前，主持人先確認要遮住的內容（每份簡報一次）。原文只從 /api/deck-mask 拿，不在快照裡；
+// 主持人手機經過對外通道，只顯示要到電腦上確認。
+const mask = { key: null, sig: "", open: false };
+
+function maskOff() {
+  return [...document.querySelectorAll("#maskItems input:not(:checked)")].map((x) => x.dataset.key);
+}
+
+function maskBody() {
+  return { key: mask.key, names: [$("maskNames").value], off: maskOff() };
+}
+
+function maskItems(view, off) {
+  $("maskItems").innerHTML = view.items.map((i) => `<label><input type="checkbox" data-key="${esc(i.key)}"${
+    (off ? !off.includes(i.key) : i.on) ? " checked" : ""}><span>${esc(i.text)} → ${esc(i.code)}</span>
+    <span class="src">第 ${i.pages.map(esc).join("、")} 頁</span></label>`).join("")
+    || `<div class="src">沒有找到病歷號、身分證字號、電話或床號</div>`;
+}
+
+function maskCard(view) {
+  const box = $("deckMask");
+  box.className = "draft";
+  box.innerHTML = `<b>送給 AI 之前，請先確認要遮住的內容</b>
+    <label>病人姓名<input type="text" id="maskNames" autocomplete="off" placeholder="例：王小明、小明"></label>
+    <div class="src">程式認不出姓名，請自己填，可以用頓號分開；沒有就留空</div>
+    <div id="maskItems"></div>
+    <div class="src">取消勾選的會照原文送出（例如 PMID 被當成病歷號）。日期不遮。圖片裡的字遮不掉，要另外確認</div>
+    <div class="row"><button id="maskShow" class="secondary">預覽送出的文字</button><span class="grow"></span>
+      <button id="maskOk">確認，可以送給 AI</button></div>
+    <div id="maskMsg" class="src"></div>
+    <pre id="maskPreview"></pre>
+    ${view.confirmed ? "" : `<div class="src">還沒確認之前，投影、翻頁、查文獻照常；要讀簡報內容的功能會請你先確認</div>`}`;
+  $("maskNames").value = view.names.join("、");
+  maskItems(view, null);
+  box.oninput = () => { $("maskPreview").textContent = ""; $("maskMsg").textContent = ""; };  // 改了內容，舊的預覽不算
+  $("maskShow").onclick = async () => {
+    const body = maskBody();
+    const r = await postJSON("/api/deck-mask/preview", body).then((x) => x.json()).catch(() => null);
+    if (body.key !== mask.key || !$("maskPreview")) return;
+    $("maskMsg").textContent = r && r.ok ? "" : (r && r.message) || "預覽失敗，請再試一次";
+    $("maskPreview").textContent = r && r.ok ? r.pages.map((t, n) => `【第 ${n + 1} 頁】\n${t.trim() || "（沒有文字）"}`).join("\n\n") : "";
+  };
+  $("maskOk").onclick = async () => {
+    const body = maskBody();
+    $("maskOk").disabled = true;
+    const r = await postJSON("/api/deck-mask", body).then((x) => x.json()).catch(() => null);
+    if (body.key !== mask.key) return;  // 等的時候換了簡報：畫面已經是另一份
+    if (r && r.ok) { mask.open = false; mask.sig = ""; if (snap) renderDeckMask(snap); return; }
+    if ($("maskOk")) $("maskOk").disabled = false;
+    if ($("maskMsg")) $("maskMsg").textContent = (r && r.message) || "沒有存成功，請再按一次";
+  };
+}
+
+async function renderDeckMask(s) {
+  const m = s.deck_mask, box = $("deckMask");
+  if (!m || PHONE_HOST) {
+    mask.key = null;
+    box.className = "src";
+    box.textContent = m && !m.confirmed ? `簡報${m.count ? `有 ${m.count} 項` : "的遮蔽內容"}要確認，請到電腦上確認；確認之前 AI 不讀簡報` : "";
+    return;
+  }
+  if (m.key !== mask.key) Object.assign(mask, { key: m.key, sig: "", open: false });
+  const card = !m.confirmed || mask.open;
+  const o = s.ocr_progress;  // 圖片文字陸續讀到，可能多出要遮的項目
+  const sig = [m.key, card, m.rev, card && o ? o.done : "", card ? "" : m.count].join("|");
+  if (sig === mask.sig) return;
+  mask.sig = sig;
+  let view = null;
+  if (card || m.count == null) {
+    view = await fetch("/api/deck-mask").then((r) => r.json()).catch(() => null);
+    if (mask.sig !== sig) return;  // 等的時候狀態又變了，由後面那次來畫
+    if (!view || view.key !== m.key) { mask.sig = ""; return; }  // 沒拿到：下一次狀態更新再試
+  }
+  if (card) {
+    if ($("maskNames") && box.dataset.key === m.key) maskItems(view, maskOff());  // 正在填：只更新清單，留住已打的字與勾選
+    else maskCard(view);
+    box.dataset.key = m.key;
+    return;
+  }
+  box.dataset.key = "";
+  box.className = "src";
+  const n = m.count ?? view.names.length + view.items.filter((i) => i.on).length;
+  box.innerHTML = `${n ? `已確認，送給 AI 前遮住 ${esc(n)} 項` : "已確認，沒有要遮的內容"} <button id="maskEdit" class="secondary">修改</button>`;
+  $("maskEdit").onclick = () => { mask.open = true; if (snap) renderDeckMask(snap); };
+}
+
 function renderDeck(s) {
   renderPresent(s);
+  renderDeckMask(s);
   if (!s.deck) {
+    if (!deckListLoaded) loadDecks(null);
     $("preview").removeAttribute("src");
     $("pageinfo").textContent = "—";
+    renderOcrConfirm(s);
     return;
   }
   if (!PHONE_HOST) $("preview").src = `/slides/${s.page}.png?w=960&v=${s.deck.version}`;
@@ -94,6 +198,7 @@ function renderDeck(s) {
   $("ocr").textContent = !o || !o.total ? "" : o.done >= o.total
     ? `投影片圖片辨識完成（${o.total} 頁）`
     : `投影片圖片辨識中：${o.done}/${o.total} 頁${o.failed ? `（${o.failed} 頁失敗，下次開啟重試）` : ""}`;
+  renderOcrConfirm(s);
   if (!deckListLoaded) loadDecks(s.deck.name);
   else {
     // 語音播放了另一份 → 下拉選單跟著顯示目前那份
@@ -145,10 +250,12 @@ function renderHostPhone(s) {
   }
 }
 
+const caseOpen = (s) => !!s.case && s.case.status !== "ended";
+
 function renderRun(s) {
   const run = s.run;
   const open = run && run.status === "open";
-  $("dispatch").disabled = !s.has_bank_question || open;
+  $("dispatch").disabled = !s.has_bank_question || open || caseOpen(s);
   $("reveal").disabled = !(open && run.kind === "single");
   $("collect").disabled = !(open && run.kind === "exam");
   $("hide").disabled = s.drawer === "hidden";
@@ -247,7 +354,7 @@ function renderAnswerTools(s) {
     $("hideAns").disabled = p !== "oe_playing";
   } else {
     $("showAns").textContent = "投影回答";
-    $("showAns").disabled = !a || s.drawer === "answer" || (s.run && s.run.status === "open");
+    $("showAns").disabled = !a || s.drawer === "answer" || !!(s.run && s.run.status === "open");
     $("hideAns").textContent = "收起回答";
     $("hideAns").disabled = !["answer", "working"].includes(s.drawer);
   }
@@ -325,8 +432,8 @@ function renderAnswer(s) {
 function renderDrafts(s) {
   $("draftNotes").textContent = (s.draft_notes || []).join("；");
   const open = s.run && s.run.status === "open";
-  $("publish").disabled = !s.drafts.length || open || !!s.quiz_job;
-  $("publish").textContent = open ? "發出去（請先公布答案或收卷）"
+  $("publish").disabled = !s.drafts.length || open || caseOpen(s) || !!s.quiz_job;
+  $("publish").textContent = caseOpen(s) ? "發出去（請先結束提問）" : open ? "發出去（請先公布答案或收卷）"
     : `發出去（${s.draft_kind === "single" ? "單題" : `考卷 ${s.drafts.length} 題`}）`;
   $("drafts").innerHTML = s.drafts.length ? s.drafts.map((q, i) => `<div class="draft">
       <span class="muted">${i + 1}.</span> ${renderQuestion(q, { showAnswer: true, showExplain: true })}
@@ -356,6 +463,314 @@ function renderQuizFold(s) {
   seenDraftIds = new Set(ids);
   seenRunId = run ? run.id : null;
 }
+
+// ---- 病例討論：會前準備 ----
+
+const CASE_STAGES = { summary: "病例摘要", differential: "鑑別診斷", analysis: "分析比較", plan: "處置計畫" };
+let caseShown = [];                  // 畫面上這批草稿的內容（正在改字時，畫面可能比伺服器舊）
+let caseKey = "";
+let casePressing = false;            // 正在按這一區：這時更新畫面，按鈕會移開或重畫，這一下就沒按到
+let caseMsgText = "";
+let caseSaving = Promise.resolve();  // 改字依序送出；核准要等前面的都存好
+
+let caseEdited = {};                 // 改過、伺服器還沒送回來的草稿 {草稿: {欄位: {value, saved}}}：先照改過的字顯示
+let caseSeen = null;
+const caseTyping = () => $("caseDrafts").contains(document.activeElement) && /INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName);
+
+function caseWarnings(d) {
+  const lines = [];
+  if (d.stale) lines.push(`<div class="stale">${esc(d.stale)}，請重新核准</div>`);
+  if (d.bank) lines.push("這一頁題庫也有題目：翻到這頁會先自動派題，公布答案後才能發出提問");
+  lines.push(...d.warnings.map((w) => `⚠ ${esc(w)}，學員可能已經看到答案`));
+  lines.push(d.answer_terms.length ? "只比對文字，同義詞、縮寫與圖片裡的字查不出來，請自己再看過" : "沒有填答案關鍵詞，沒有做透露檢查");
+  return lines.map((l) => `<div>${l}</div>`).join("");
+}
+
+function caseDraftHtml(d, pages) {
+  const pageList = [...new Set([...Array(pages).keys()].map((i) => i + 1).concat(d.page))];
+  const opts = pageList.map((n) => `<option value="${n}"${n === d.page ? " selected" : ""}>第 ${n} 頁</option>`).join("");
+  const stages = Object.entries(CASE_STAGES).map(([k, v]) => `<option value="${k}"${k === d.stage ? " selected" : ""}>${v}</option>`).join("");
+  const kps = d.key_points.concat({ text: "", page: null, quote: "" }).map((k) => `<input type="text" data-f="key_points" value="${esc(k.text)}" aria-label="參考重點"
+      placeholder="再加一個重點">${k.quote ? `<div class="src">依據：第 ${esc(k.page)} 頁「${esc(k.quote)}」</div>` : ""}`).join("");
+  const fus = [0, 1, 2].map((i) => `<input type="text" data-f="followups" maxlength="120" value="${esc(d.followups[i] || "")}" aria-label="預備追問 ${i + 1}">`).join("");
+  return `<div class="draft" data-id="${esc(d.id)}">
+    <div class="row top"><select data-f="page" aria-label="頁碼">${opts}</select><select data-f="stage" aria-label="階段">${stages}</select>
+      <span class="grow"></span><button class="secondary" data-del="${esc(d.id)}">刪除</button></div>
+    <label>提問（會投影給學員看）<textarea data-f="question" rows="2" maxlength="200">${esc(d.question)}</textarea></label>
+    <div class="kp">參考重點（只有你看得到；清空就是刪除）${kps}</div>
+    <div class="kp">預備追問（最多 3 個）${fus}</div>
+    <label>答案關鍵詞（用「、」分開，用來檢查前面的頁有沒有先透露答案）<input type="text" data-f="answer_terms" value="${esc(d.answer_terms.join("、"))}"></label>
+    <div class="warn err" data-warn="${esc(d.id)}">${caseWarnings(d)}</div></div>`;
+}
+
+// 伺服器的草稿，加上剛改、還沒送回來的字。經過對外通道時會慢，不能先跳回舊的字
+function caseDraftsNow(c) {
+  if (c !== caseSeen) {  // 新的一份狀態：已經存好的欄位就以伺服器為準
+    caseSeen = c;
+    for (const fields of Object.values(caseEdited)) for (const f of Object.keys(fields)) if (fields[f].saved) delete fields[f];
+  }
+  return c.drafts.map((d) => ({ ...d,
+    ...Object.fromEntries(Object.entries(caseEdited[d.id] || {}).map(([f, e]) => [f, e.value])) }));
+}
+
+function renderCaseDrafts(c, pages) {
+  const drafts = caseDraftsNow(c), key = JSON.stringify([drafts, pages]);
+  if (key === caseKey) return;
+  if (caseTyping()) {  // 改到一半不重畫，只更新警示；離開欄位後再畫
+    for (const d of drafts) {
+      const w = [...$("caseDrafts").querySelectorAll("[data-warn]")].find((e) => e.dataset.warn === d.id);
+      if (w) w.innerHTML = caseWarnings(d);
+    }
+    return;
+  }
+  caseKey = key;
+  caseShown = drafts;
+  $("caseDrafts").innerHTML = drafts.map((d) => caseDraftHtml(d, pages)).join("");
+}
+
+function renderCaseJob(c) {
+  $("caseSuggest").disabled = !!c.job || !snap.deck;
+  $("caseSuggest").textContent = c.job ? `讀簡報中…（${Math.max(0, Math.round(Date.now() / 1000 - c.job.started_at))} 秒）` : "讀簡報，建議提問";
+}
+
+// ---- 病例討論：現場 ----
+
+let seenCaseId = null;  // 已經自動展開過的提問：只展開一次，老師收合後不再打開
+let caseBusy = false;
+
+// 參考重點列給老師看；要不要投影由上面那顆按鈕決定
+let caseKeysNow = "";
+function caseKeysHtml(q) {
+  if (!q || !q.key_points.length) return "";
+  const text = (k) => `${esc(k.text)}${k.quote ? ` <span class="src">第 ${esc(k.page)} 頁「${esc(k.quote)}」</span>` : ""}`;
+  return `<div class="kp">參考重點（${q.points_shown ? "投影中" : "只有你看得到"}）<ul>${q.key_points.map((k) => `<li>${text(k)}</li>`).join("")}</ul></div>`;
+}
+
+// 追問：預備的、自己寫的，都可以改字再投影。投影中的不能改，要先收回。
+let caseEdits = {};      // 這個提問裡改過的字 {列: 文字}
+let caseFor = "";        // caseEdits 與查文獻欄位屬於哪一個提問
+let caseFollowKey = "";
+const caseNorm = (t) => t.trim().split(/\s+/).join(" ");  // 和伺服器存的一樣，才認得出投影中的是哪一句
+
+function caseFollowRows(q) {
+  const rows = [
+    ...q.preset.map((t) => ({ key: `preset:${t}`, from: "預備", text: t })),
+    { key: "own", from: "自己寫", text: "" },
+  ];
+  const left = new Set(q.followups);
+  for (const r of rows) {
+    r.text = caseEdits[r.key] ?? r.text;
+    r.shown = left.delete(caseNorm(r.text));
+  }
+  // 對不到任何一列的（自己寫的）也要能收回；排在最後，其他列才不會移位
+  return rows.concat([...left].map((t) => ({ key: `shown:${t}`, from: "投影中", text: t, shown: true })));
+}
+
+function renderCaseFollow(q) {
+  if (!q) {
+    if (caseFollowKey) $("caseFollow").innerHTML = caseFollowKey = "";
+    return;
+  }
+  if ($("caseFollow").contains(document.activeElement) && document.activeElement.tagName === "TEXTAREA") return;  // 改到一半不重畫
+  const rows = caseFollowRows(q), key = JSON.stringify([q.id, rows]);
+  if (key === caseFollowKey) return;
+  caseFollowKey = key;
+  $("caseFollow").innerHTML = `<div class="kp">追問（按投影，大家才看得到）</div>` + rows.map((r) => `<div class="follow" data-key="${esc(r.key)}">
+      <div><textarea rows="2" maxlength="120" aria-label="${esc(r.from)}的追問" placeholder="${r.key === "own" ? "自己寫一個追問" : ""}"${r.shown ? " readonly" : ""}>${esc(r.text)}</textarea>
+        <div class="src">${esc(r.from)}</div></div>
+      <button class="${r.shown ? "secondary" : ""}" data-project="${r.shown ? "" : "1"}">${r.shown ? "收回" : "投影"}</button></div>`).join("");
+}
+
+function renderCaseLookup(s, q) {
+  $("caseLookup").style.display = q ? "" : "none";
+  if (!q) return;
+  $("caseSearchGo").disabled = !!s.answer_job;
+  $("caseSearchGo").textContent = s.answer_job ? "查詢中…" : "查文獻";
+}
+
+$("caseFollow").addEventListener("input", (ev) => { caseEdits[ev.target.closest(".follow").dataset.key] = ev.target.value; });
+$("caseFollow").addEventListener("click", async (ev) => {
+  if (ev.target.dataset.project === undefined) return;
+  const row = ev.target.closest(".follow"), shown = !!ev.target.dataset.project;
+  const r = await caseAct("followup", { text: row.querySelector("textarea").value, shown });
+  if (!r) return;
+  if (r.phi.length) return caseSay(`疑似含病人識別資訊（${r.phi.join("、")}），沒有投影`);
+  if (shown && row.dataset.key === "own") delete caseEdits.own;  // 投影後空出來，可以再寫下一個
+  if (snap) renderCasePrep(snap);
+});
+$("caseSearchGo").onclick = async () => {
+  const text = $("caseSearch").value.trim();
+  if (!text) return caseSay("請先寫要查的問題");
+  const res = await postJSON("/api/ask", { text, route: "openevidence", refs: [] });
+  const data = await res.json().catch(() => ({}));
+  caseSay(!res.ok ? data.detail || "送出失敗，請再試一次"
+    : data.sent === false ? `疑似含病人識別資訊（${(data.phi || []).join("、")}），沒有送出` : "");
+};
+
+const caseBlock = (s) => !s.presenting ? "請先播放簡報" : s.run && s.run.status === "open" ? "請先公布答案或收卷" : "";
+
+// 按鈕固定位置、只切換能不能按：按完就消失的話，連點兩下會按到移過來的下一顆。
+// 第一顆提問前是「發出提問」；提問後投影被收起或換成別的內容（查文獻的結果、學員的提問）時，變成「回到提問」
+function renderCaseLive(s) {
+  const c = s.cases, open = caseOpen(s), q = open ? s.case : null;
+  const here = s.deck && !s.deck.temp_kind ? c.points.find((p) => p.page === s.page + 1) : null;
+  if (open && q.id !== seenCaseId) $("secCase").open = true;
+  if (open) seenCaseId = q.id;
+  $("caseLive").style.display = open || here ? "" : "none";
+  const why = !here || open ? "" : here.stale ? `${here.stale}，請重新核准` : caseBlock(s);
+  $("caseHead").innerHTML = open
+    ? `<div class="muted">第 ${q.page} 頁 · ${esc(q.stage_label)} · 提問中，請學員口頭回答</div><div class="q">${esc(q.question)}</div>`
+    : here ? `<div class="muted">本頁有提問 · ${esc(here.stage_label)}</div><div class="q">${esc(here.question)}</div>${why ? `<div class="err">${esc(why)}</div>` : ""}` : "";
+  const away = open && s.drawer !== "case";
+  $("caseAsk").disabled = open ? !away : !here || !!why;
+  $("caseAsk").textContent = away ? "回到提問" : open ? "進行中" : "發出提問";
+  $("caseAsk").dataset.act = away ? "show" : "ask";
+  const shown = open && !!q.points_shown;  // 參考重點：一次全部投影或收回，提問中隨時可以按
+  $("caseKeysShow").disabled = !open || !q.key_points.length;
+  $("caseKeysShow").textContent = shown ? "收回參考重點" : "投影參考重點";
+  $("caseKeysShow").dataset.shown = shown ? "" : "1";
+  $("caseKeysShow").classList.toggle("secondary", shown);
+  $("caseNext").disabled = $("caseEnd").disabled = !open;
+  $("caseNotice").textContent = c.notice;
+  if ((q ? q.id : "") !== caseFor) {
+    caseFor = q ? q.id : "";
+    caseEdits = {};
+    $("caseSearch").value = "";
+  }
+  const keys = caseKeysHtml(q);
+  if (keys !== caseKeysNow) $("caseKeys").innerHTML = caseKeysNow = keys;  // 沒變就不重畫，選取的字才不會消失
+  renderCaseFollow(q);
+  renderCaseLookup(s, q);
+}
+
+async function caseAct(path, body) {
+  if (caseBusy) return null;  // 連點只算一次
+  caseBusy = true;
+  try { return await casePost(path, body); } finally { caseBusy = false; }
+}
+$("caseAsk").onclick = (ev) => caseAct(ev.target.dataset.act);
+$("caseKeysShow").onclick = (ev) => caseAct("points", { shown: !!ev.target.dataset.shown });
+$("caseNext").onclick = () => caseAct("end", { next: true });
+$("caseEnd").onclick = () => caseAct("end", {});
+
+// 核准過的每一題都能從這裡發出，不必先翻到那一頁
+let casePoints = "";
+function renderCasePoints(s, c) {
+  const open = caseOpen(s), why = open ? "" : s.deck && s.deck.temp_kind ? "請先回到病例簡報" : caseBlock(s);
+  const card = (p) => {
+    const now = open && s.case.page === p.page;
+    return `<div class="ans-card point"><div>第 ${p.page} 頁 · ${esc(p.stage_label)}：${esc(p.question)}
+      ${p.stale ? `<div class="stale">${esc(p.stale)}，不能發出，請重新核准</div>` : ""}
+      ${p.bank ? `<div class="src">這一頁題庫也有題目：自己翻到這頁會先自動派題</div>` : ""}</div>
+      <button data-ask="${esc(p.id)}"${open || why || p.stale ? " disabled" : ""}>${now ? "進行中" : "發出提問"}</button></div>`;
+  };
+  const html = !c.points.length ? "" : `<h3>已核准的提問</h3>
+    <div class="src">核准後不會自動投影。按「發出提問」，投影幕會翻到那一頁並顯示問題，請學員口頭回答。</div>
+    ${why ? `<div class="err">現在還不能發出：${why}</div>` : ""}` + c.points.map(card).join("");
+  if (html !== casePoints) $("casePoints").innerHTML = casePoints = html;
+}
+$("casePoints").addEventListener("click", async (ev) => {
+  const id = ev.target.dataset.ask;
+  if (id && await caseAct("ask", { id })) $("secCase").scrollIntoView();  // 接下來要按的按鈕在這一區最上面
+});
+
+// 左邊的箭頭展開就開始使用；收合只是收起來，進行中的提問不會中斷
+let caseEnabling = false;
+async function caseEnable() {
+  if (caseEnabling || !$("secCase").open || !snap || !snap.cases || snap.cases.enabled) return;
+  caseEnabling = true;
+  try { await casePost("enabled", { enabled: true }); } finally { caseEnabling = false; }
+}
+$("secCase").addEventListener("toggle", caseEnable);
+
+function renderCasePrep(s) {
+  if (casePressing) return;  // 放開後 caseRedraw 會補畫
+  const c = s.cases || { enabled: false };
+  $("casePrep").style.display = c.enabled ? "" : "none";
+  if (!c.enabled) {
+    $("caseStatus").textContent = caseMsgText = "";
+    caseEnable();  // 程式重開過、這一區還展開著
+    return;
+  }
+  $("caseMsg").textContent = caseMsgText;
+  const parts = [];
+  if (caseOpen(s)) parts.push("提問中");
+  else if (c.current) parts.push("本頁有提問");
+  $("caseStatus").classList.toggle("live", caseOpen(s) || !!c.current);
+  renderCaseLive(s);
+  if (c.job) parts.push("讀簡報中…");
+  if (c.drafts.length) parts.push(`草稿 ${c.drafts.length} 個`);
+  if (c.points.length) parts.push(`已核准 ${c.points.length} 個`);
+  $("caseStatus").textContent = parts.map((t) => `· ${t}`).join(" ");
+  renderCaseJob(c);
+  $("caseAdd").disabled = !s.deck;
+  $("caseEdit").style.display = c.points.length && !c.drafts.length ? "" : "none";
+  $("caseNotes").textContent = c.notes.join("；");
+  renderCaseDrafts(c, s.deck ? s.deck.page_count : 0);
+  $("caseApprove").style.display = c.drafts.length ? "" : "none";
+  $("caseApprove").textContent = `核准這些提問（${c.drafts.length} 個${c.points.length ? `，取代原本核准的 ${c.points.length} 個` : ""}）`;
+  renderCasePoints(s, c);
+}
+
+function caseSay(text) {
+  caseMsgText = text;
+  $("caseMsg").textContent = text;
+}
+
+// 成功回傳伺服器的內容，失敗回傳 null 並把原因寫在畫面上
+async function casePost(path, body) {
+  const r = await postJSON(`/api/case/${path}`, body);
+  const data = await r.json().catch(() => ({}));
+  const why = data.problems ? data.problems.join("；") : typeof data.detail === "string" ? data.detail : "沒有成功，請再試一次";
+  caseSay(r.ok ? "" : why);
+  if (snap) renderCasePrep(snap);
+  return r.ok ? data : null;
+}
+
+$("caseSuggest").onclick = async () => {
+  const drafts = snap && snap.cases.drafts.length;
+  if (drafts && !confirm("還有沒核准的草稿，要取代嗎？")) return;
+  await caseSaving;
+  casePost("suggest", { replace: !!drafts });
+};
+$("caseAdd").onclick = () => casePost("drafts/add", { page: snap.page + 1, stage: "differential" });
+$("caseEdit").onclick = () => casePost("drafts/edit");
+$("caseApprove").onclick = async () => { await caseSaving; casePost("approve"); };
+$("caseDrafts").addEventListener("change", (ev) => {
+  const box = ev.target.closest(".draft"), f = ev.target.dataset.f;
+  const d = box && caseShown.find((x) => x.id === box.dataset.id);
+  if (!d || !f) return;
+  const all = [...box.querySelectorAll(`[data-f="${f}"]`)].map((e) => e.value);
+  const value = f === "page" ? Number(all[0]) : f === "stage" || f === "question" ? all[0]
+    : f === "answer_terms" ? all[0].split(/[、,，;；]/)
+    : f === "key_points" ? all.map((text, i) => ({ page: null, quote: "", ...d.key_points[i], text })) : all;
+  const kept = f === "key_points" ? value.filter((k) => k.text.trim())
+    : Array.isArray(value) ? value.map((t) => t.trim()).filter(Boolean) : value;  // 和伺服器一樣略過空白的項目
+  const edit = { value: kept, saved: false }, fields = caseEdited[d.id] = caseEdited[d.id] || {};
+  fields[f] = edit;
+  caseSaving = caseSaving.then(async () => {
+    edit.saved = !!await casePost("drafts/update", { id: d.id, [f]: value });
+  }).catch(() => caseSay("沒有存好，請再改一次")).then(() => {
+    if (edit.saved || fields[f] !== edit) return;
+    delete fields[f];  // 沒存成功：一定重畫回伺服器的內容，核准的才是畫面上看到的
+    caseKey = "";
+    if (snap) renderCasePrep(snap);
+  });
+});
+$("caseDrafts").addEventListener("click", (ev) => {
+  const id = ev.target.dataset && ev.target.dataset.del;
+  if (id) caseSaving = caseSaving.then(() => casePost("drafts/remove", { id })).catch(() => {});
+});
+const caseRedraw = () => setTimeout(() => { casePressing = false; if (snap && snap.cases && snap.cases.enabled) renderCasePrep(snap); }, 0);
+$("secCase").addEventListener("pointerdown", () => { casePressing = true; });
+// 連點的第二下不算：第一下已經把按鈕換成別的意思（投影→收回），或換成別的內容
+$("secCase").addEventListener("click", (ev) => {
+  if (ev.detail > 1 && ev.target.tagName === "BUTTON") { ev.stopPropagation(); ev.preventDefault(); }
+}, true);
+document.addEventListener("pointerup", caseRedraw);
+document.addEventListener("pointercancel", caseRedraw);
+$("secCase").addEventListener("focusout", () => { if (!casePressing) caseRedraw(); });
+setInterval(() => { if (snap && snap.cases && snap.cases.job) renderCaseJob(snap.cases); }, 1000);
 
 // ---- 語音 ----
 
@@ -498,6 +913,7 @@ function apply(s) {
   renderAnswer(s);
   renderDrafts(s);
   renderQuizFold(s);
+  renderCasePrep(s);
   renderVoice(s);
   renderRecording(s);
 }

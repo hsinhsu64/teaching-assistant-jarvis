@@ -31,7 +31,9 @@ HOST_SWITCHES = {"/api/phone/control-enabled", "/api/phone/search-enabled"}
 DENIED_EXACT = {"/display", "/source/page.png"}
 DENIED_PREFIX = ("/slides/", "/deck/links/", "/api/host-phone/",
                  # 會議記錄：去識別候選（病人姓名、病歷號）、逐字稿、會議記錄只在筆電看
-                 "/api/meetings")
+                 "/api/meetings",
+                 # 簡報要遮住的內容：病人姓名、病歷號的原文
+                 "/api/deck-mask")
 # 例外（使用者 2026-11-22 選擇）：手機看每場進度（/api/meeting-status）、按「在這台電腦轉寫」；不經手病人資料
 PHONE_MEETING_POST = re.compile(r"/api/meetings/[^/]+/transcribe-local")
 BAD_CODE_PAGE = ("<!doctype html><meta charset='utf-8'>"

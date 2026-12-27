@@ -120,6 +120,14 @@ def test_paired_phone_cannot_get_slide_images(gate, state):
         assert gate.get(path).status_code == 403, path
 
 
+def test_paired_phone_cannot_see_what_is_masked(gate, state):
+    pair(gate, state)
+    assert gate.get("/api/state?audience=host").status_code == 200
+    assert gate.get("/api/deck-mask").status_code == 403
+    for path in ("/api/deck-mask", "/api/deck-mask/preview"):
+        assert gate.post(path, json={"key": "x"}).status_code == 403
+
+
 def test_paired_phone_cannot_reach_meeting_minutes(gate, state):
     """審查：會議記錄的去識別候選（病人姓名、病歷號）、逐字稿、會議記錄不經對外通道。"""
     pair(gate, state)

@@ -14,15 +14,18 @@ from pathlib import Path
 from typing import Callable, Literal
 
 from .answering import Answer
+from .case_desk import CaseDesk
 from .config import Config
 from .converter import ConversionReport, Converter, convert_pending, find_sources, list_deck_entries, needs_conversion
 from .deck import Deck, DeckError, list_decks
 from .host_phone import HostPairing
+from .mask_desk import MaskDesk
 from .persona import app_info
 from .phone_mic import PhoneMic
 from .phi import find_phi
 from .quiz import Question, QuizClosed, QuizRun
 from .records import save_record
+from .slide_ocr import OCR_MARK
 
 VOICE_CONFIRM_TTL = 180  # 語音查詢等確認的秒數，過了作廢（spec §5.4，2026-11-06）
 
@@ -45,7 +48,7 @@ class AppState:
         self.deck_version = ""
         self._open_count = 0
         self.page = 0
-        self.drawer: Literal["hidden", "quiz", "results", "answer", "working", "teacher"] = "hidden"
+        self.drawer: Literal["hidden", "quiz", "results", "answer", "working", "teacher", "case"] = "hidden"
         self.run: QuizRun | None = None
         self.token = secrets.token_urlsafe(16)
         self.public_base: str | None = None
@@ -71,6 +74,9 @@ class AppState:
         self._web_close_thread: threading.Thread | None = None
         self.page_ocr: dict[int, str] = {}     # 投影片圖片辨識（0-based 頁 → 抄錄文字）
         self.ocr_progress: dict | None = None  # {done, total[, failed]}
+        # 新簡報的圖片先問主持人才送辨識：等確認時是 {"pages": [從 1 起算]}；按過的記在 ocr_confirmed（content_hash）
+        self.ocr_confirm: dict | None = None
+        self.ocr_confirmed: set[str] = set()
         self.phi_hits: list[str] = []
         # Phase 3：語音
         self.voice_phi_alert = False          # 語音逐字稿疑似含識別資訊（黃燈）
@@ -114,6 +120,8 @@ class AppState:
         self._turn_no = 0
         self.voice_cloud_ok = True            # 最近一次連語音雲端是否成功（斷網時 voice_status 會自己回 standby）
         self.recorder = None                  # 會議錄音器（recording.Recorder；launcher 接上）
+        self.masks = MaskDesk(self)           # 簡報文字送 AI 前的遮蔽與確認
+        self.cases = CaseDesk(self)           # 病例討論（預設關）
 
     def set_voice_confirm(self, question: str, original: str, route: str, refs: list[str]) -> None:
         self.voice_confirm = {"question": question, "original": original, "route": route,
@@ -140,14 +148,18 @@ class AppState:
 
     def open_deck(self, path: Path) -> None:
         try:
-            self.deck = Deck(path)
+            deck = Deck(path)
         except DeckError as e:
-            self.deck = None
+            deck = None
             self.warnings.append(str(e))
-        self._new_version(path)
-        self.page_ocr = {}
-        self.ocr_progress = None
-        self.page = 0
+        with self.lock:  # 簡報、版本與圖片確認一起換：換到一半時，舊畫面的確認不能算到新的簡報
+            self.deck = deck
+            self._new_version(path)
+            self.page_ocr = {}
+            self.ocr_progress = None
+            self.ocr_confirm = None
+            self.page = 0
+        self.cases.on_deck_changed()
         # 不清空 _auto_dispatched：同一場重播同一份簡報，已自動派過的題不再自動派（§6.0）
         self._changed()
 
@@ -159,12 +171,35 @@ class AppState:
             mtime = 0
         self.deck_version = f"{self.token[:8]}-{self._open_count}-{mtime}"
 
+    def confirm_ocr(self, version: str) -> bool:
+        """主持人確認圖片已遮住識別資訊，可以送出辨識。version 是畫面上那一份：
+        畫面還開著、簡報已經換了就不算，避免確認到沒看過的那一份。"""
+        with self.lock:
+            if (self.ocr_confirm is None or self.deck is None or self.summary_path is not None
+                    or version != self.deck_version):
+                return False
+            self.ocr_confirmed.add(self.deck.content_hash)
+            self.ocr_confirm = None
+        self._changed()
+        return True
+
     @property
     def answer_deck(self) -> Deck | None:
         """回答與出題用的「今天的簡報」：摘要簡報播放中仍是原本那份（摘要簡報不當作出處，§6.2b）。"""
         if self.summary_path is not None and self._summary_restore is not None:
             return self._summary_restore[0]
         return self.deck
+
+    def deck_texts(self, deck: Deck | None = None, ocr: bool = True) -> list[str]:
+        """「今天的簡報」逐頁的原文；有圖片辨識的頁，抄錄的字接在標記後面。沒有簡報時是空的。
+        只在這台電腦上用；要送給 AI 的一律改用 masks.pages()。"""
+        with self.lock:
+            current = self.answer_deck
+            deck = deck or current
+            ocr = self.page_ocr if ocr and deck is current else {}
+        if deck is None:
+            return []
+        return [deck.page_text(i) + (f"\n{OCR_MARK}\n{ocr[i]}" if ocr.get(i) else "") for i in range(deck.page_count)]
 
     @property
     def last_summary(self) -> Path | None:
@@ -307,7 +342,9 @@ class AppState:
             want, self.deck_converting = self.deck_converting, None
         self.set_deck_paths(self.list_deck_files())
         if pdf is not None and want is not None:
-            if want["play"]:
+            if self.cases.is_open():  # 不在大家想問題時換掉簡報
+                self.warnings.append(f"「{pdf.stem}」已轉好，結束提問後再播放")
+            elif want["play"]:
                 self.play(pdf)
             elif not self.presenting:
                 self.open_deck(pdf)
@@ -357,6 +394,7 @@ class AppState:
                     self.close_source_view()
                 self._changed()
                 return
+            self.cases.end()
             if self.deck is not None:
                 self._last_page[self.deck.name] = self.page
             self.presenting = False
@@ -378,7 +416,9 @@ class AppState:
         self.deck_version = f"{self.token[:8]}-{self._open_count}-{self.deck.path.stat().st_mtime_ns}"
         self.page_ocr = {}
         self.ocr_progress = None
+        self.ocr_confirm = None
         self.page = max(0, min(self.page, self.deck.page_count - 1))
+        self.cases.on_deck_changed()
         self._changed()
 
     def goto(self, page: int) -> None:
@@ -407,6 +447,8 @@ class AppState:
             return
         if self.run is not None and self.run.status == "open":
             return
+        if self.cases.is_open():  # 提問進行中先不派；不算派過，之後翻到這頁仍會派
+            return
         self._auto_dispatched.add(key)
         self.start_run("single", [self.bank[key]], notify=False)
 
@@ -423,16 +465,26 @@ class AppState:
         with self.lock:
             if self.run is not None and self.run.status == "open":
                 raise RuntimeError("目前已有開放中的題目")
+            if self.cases.is_open():
+                raise RuntimeError("提問進行中，請先結束提問")
             self.run = QuizRun(kind, questions)
             self.drawer = "quiz"
-            if (self.answer_job or {}).get("kind") == "summary":
-                self.answer_job = None  # 開始派題：放棄整理中的摘要簡報（§6.2b）
-            self.figure_zoom = None
-            if self.source_view is not None:
-                self.close_source_view()  # 原文畫面在最上層，會蓋住題目與 QR（審查 #9）
+            self.clear_for_question()
         if notify:
             self._changed()
         return self.run
+
+    def clear_for_question(self) -> None:
+        """派題或發出病例提問：放棄整理中的摘要簡報（§6.2b），收掉蓋住題目的畫面。呼叫端持有 lock。"""
+        if (self.answer_job or {}).get("kind") == "summary":
+            self.answer_job = None
+        self.clear_overlays()
+
+    def clear_overlays(self) -> None:
+        """收掉在最上層、會蓋住題目與 QR 的附圖與原文畫面（審查 #9）。呼叫端持有 lock。"""
+        self.figure_zoom = None
+        if self.source_view is not None:
+            self.close_source_view()
 
     def submit(self, client_id: str, answers: dict[str, int], final: bool) -> None:
         if self.run is None:
@@ -687,6 +739,7 @@ class AppState:
             "teacher_questions_shown": ([{"text": q["text"]} for i in self.teacher_shown
                                          if (q := self._teacher(i)) is not None] if self.drawer == "teacher" else []),
             "run": run,
+            "case": self.cases.display_view(),
             "phone_url": self.phone_url(),
             "phone_pending": self.phone_pending,
             "deck_converting": dict(self.deck_converting) if self.deck_converting else None,
@@ -736,11 +789,15 @@ class AppState:
             snap["draft_notes"] = list(self.draft_notes)
             snap["phi_hits"] = list(self.phi_hits)
             snap["ocr_progress"] = self.ocr_progress
+            snap["deck_mask"] = self.masks.summary()
+            snap["ocr_confirm"] = self.ocr_confirm if self.summary_path is None else None
             snap["voice_ref"] = self.voice_ref
             snap["ref_candidates"] = list(self.ref_candidates)
             snap["warnings"] = list(self.warnings)
             snap["checks"] = list(self.checks)
             snap["has_bank_question"] = self._current_key() in self.bank
+            snap["cases"] = self.cases.host_view()
+            snap["case"] = self.cases.session.view_for_host() if self.cases.is_open() else None
         return snap
 
 

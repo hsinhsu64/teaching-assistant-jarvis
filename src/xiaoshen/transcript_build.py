@@ -112,7 +112,7 @@ def speaker_summaries(lines: list[dict], samples: int = 3) -> list[dict]:
 
 
 def phi_candidates(lines: list[dict], names: list[str]) -> list[dict]:
-    """去識別候選：規則（病歷號、身分證、電話、生日、床號）＋人名辨識找到的名字。
+    """去識別候選：規則（病歷號、身分證、電話、床號）＋人名辨識找到的名字。
     {text, kind, count, lines}；同一字串只列一次；長的排前面（換代號時要先換長的）。"""
     found: dict[str, str] = {}
     # 同一人連續的句子接起來掃（Whisper 會把一支電話切成兩句；會議記錄送出前也是這樣接起來的）

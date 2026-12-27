@@ -12,6 +12,7 @@ import os
 import subprocess
 import sys
 import webbrowser
+from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
@@ -32,6 +33,7 @@ from .oe_relay import relay_connected
 from .oe_setup import ensure_relay, find_oe_mcp, resolve_oe_script
 from .selfcheck import (PHONE_FIRST_CHECK_DELAY, PHONE_GIVE_UP_SECONDS, _default_http_get, confirm_phone_link,
                         openevidence_result, references_check, run_checks)
+from . import slide_ocr
 from .slide_ocr import SlideReader, gemini_transcriber
 from .first_run import ensure_data_folder
 from .host_phone import create_gateway
@@ -292,6 +294,8 @@ async def _amain() -> None:
     set_renderer(renderer)
     bank, bank_warnings = load_bank(config.folder("題庫") / "題庫.xlsx")
     state = AppState(config, bank)
+    state.masks.store = app_data_dir() / "deck_private"
+    state.masks.cleanup(datetime.now())
     recorder = await asyncio.to_thread(setup_recorder, config, state)
     state.warnings.extend(f"題庫 {w}" for w in bank_warnings)
     if relay_note:
@@ -377,19 +381,6 @@ async def _amain() -> None:
         if {n: len(d.pages) for n, d in library.docs.items()} != before:
             state._changed()
 
-    async def watch_slide_images():
-        """開了新簡報就在背景抄錄以圖片為主的投影片。翻頁不受影響。"""
-        reader = SlideReader(state, gemini_transcriber(config.model_ocr), OCR_CACHE_DIR)
-        last = None
-        while True:
-            if state.deck is not None and state.deck_version != last and state.summary_path is None:
-                last = state.deck_version
-                try:
-                    await asyncio.to_thread(reader.run_once)
-                except Exception as e:
-                    state.warnings.append(f"投影片圖片辨識失敗：{e}")
-            await asyncio.sleep(5)
-
     async def watch_presentations():
         """自我檢查跑完後馬上轉一次（開機時沒轉的 pptx），之後每 30 秒檢查有沒有新的或改過的。"""
         while True:
@@ -402,7 +393,8 @@ async def _amain() -> None:
                 asyncio.create_task(retention.watch(config))]  # 會議記錄做好 30 天後刪錄音與逐字稿
     quit_event = asyncio.Event()
     state.quit_handler = make_quit_handler(asyncio.get_running_loop(), quit_event)
-    ocr_task = asyncio.create_task(watch_slide_images())  # 不放進 serving：失敗不影響伺服器
+    ocr_task = asyncio.create_task(slide_ocr.watch(  # 不放進 serving：失敗不影響伺服器
+        state, SlideReader(state, gemini_transcriber(config.model_ocr), OCR_CACHE_DIR)))
 
     def recording_mic():
         from .audio_io import MicStream

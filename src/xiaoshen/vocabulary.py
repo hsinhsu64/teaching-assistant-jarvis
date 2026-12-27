@@ -63,13 +63,12 @@ def deck_context(state):
         return vocab() + pending_prompt(state.active_voice_confirm())
 
     def vocab() -> str:
-        deck = state.answer_deck
-        if deck is None:
+        if not state.masks.confirmed():  # 沒有簡報，或主持人還沒確認要遮住的內容
             return ""
-        key = state.deck_version
+        key = f"{state.deck_version}/{state.masks.rev}"
         if key not in cache:
             cache.clear()
-            cache[key] = vocabulary_prompt(deck_terms([deck.page_text(i) for i in range(deck.page_count)]))
+            cache[key] = vocabulary_prompt(deck_terms(state.masks.pages(ocr=False)))
         return cache[key]
 
     return context

@@ -1,3 +1,4 @@
+import threading
 import time
 import pytest
 
@@ -640,3 +641,19 @@ def test_refresh_deck_list_opens_newest_pdf_but_waits_for_a_pptx(state_factory, 
     os.utime(folder / "New.pdf", (new.stat().st_mtime, new.stat().st_mtime))
     st.refresh_deck_list()
     assert st.deck.name == "New" and not st.presenting
+
+
+@pytest.mark.parametrize("play", [True, False])
+def test_converted_deck_waits_while_a_question_is_open(state, make_pdf, play):
+    from fakes import ask_case
+
+    gate = threading.Event()
+    state.deck_converter = _pdf_maker(make_pdf, gate)
+    src = state.config.folder("簡報") / "新病例.pptx"
+    src.write_bytes(b"x")
+    assert state.request_deck(src, play=play) == "converting"
+    s = ask_case(state)
+    gate.set()
+    state._convert_thread.join(5)
+    assert state.deck.name == "D" and state.cases.is_open() and state.cases.session is s
+    assert state.warnings == ["「新病例」已轉好，結束提問後再播放"]

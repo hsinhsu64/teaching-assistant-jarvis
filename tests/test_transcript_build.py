@@ -69,7 +69,7 @@ def test_find_phi_kinds_matches_find_phi():
     assert [t for t, _ in kinds] == find_phi(text)
     d = dict(kinds)
     assert d["A123456789"] == "id" and d["0912-345-678"] == "phone"
-    assert d["12床"] == "bed" and d["2015/3/4"] == "birthday"
+    assert d["12床"] == "bed" and "2015/3/4" not in d  # 日期不算識別資訊
     assert d["病歷號 1234567"] == "chart"
 
 

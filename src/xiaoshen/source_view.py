@@ -18,6 +18,7 @@ from .deck import Deck, DeckError
 from .platform_support import kill_profile_processes
 from .fulltext import NeedsFallback, fetch_full_text
 from .grounding import match_quote, normalize_keep
+from .mask_desk import MaskNotConfirmed
 from .pubmed import PubMedError, _default_get, fetch_pmid, lookup_doi, pmc_fulltext, pmc_id
 from .source_text import SourceDoc, SourceUnreadable, fetch_bytes, pdf_pages
 
@@ -218,10 +219,16 @@ class SourceViewer:
             deck = self._page_deck
             if deck is None:
                 raise SourceUnreadable("找不到這份資料")
-            pages = [deck.page_text(i) for i in range(deck.page_count)]
+            if view.get("doc") == DECK_LABEL:  # 簡報：遮蔽後的文字；檔名可能有病人姓名，不當標題
+                try:
+                    title, pages = DECK_LABEL, st.masks.pages(deck)
+                except MaskNotConfirmed as e:
+                    raise SourceUnreadable(str(e)) from e
+            else:
+                title, pages = deck.name, [deck.page_text(i) for i in range(deck.page_count)]
             if not any(p.strip() for p in pages):
                 raise SourceUnreadable("這份是掃描檔，讀不到文字")
-            return SourceDoc(deck.name, citation, pages, paged=True, full_text=True, origin="pdf")
+            return SourceDoc(title, citation, pages, paged=True, full_text=True, origin="pdf")
         ref = self._ref_for(view, ans, card)
         if ref is None:
             raise SourceUnreadable("這張沒有文獻出處")

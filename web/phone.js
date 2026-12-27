@@ -232,6 +232,10 @@ function renderControl(v) {
     el.innerHTML = `<p class="msg">主持人已暫停手機投影控制</p>`;
     return;
   }
+  if (v.case_open) {
+    el.innerHTML = `<p class="msg">提問進行中，請主持人操作</p>`;
+    return;
+  }
   if (v.quiz_open && !v.presenting) {
     el.innerHTML = `<p class="msg">作答進行中，暫不開放播放</p>`;
     return;

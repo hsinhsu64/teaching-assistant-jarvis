@@ -6,7 +6,7 @@ from xiaoshen.live_backend import ToolCall
 from xiaoshen.phi import find_phi
 from xiaoshen.voice_tools import TOOLS, system_instruction, VoiceTools
 
-from fakes import FakeLLM
+from fakes import FakeLLM, ask_case
 
 QUOTE = "We recommend calcineurin inhibitors as first-line therapy"
 
@@ -1135,3 +1135,106 @@ def test_ask_summary_without_results_does_not_search(deck_state):
 def test_prompt_says_about_me_must_be_spoken():
     text = system_instruction()
     assert "about_me 回傳後一定要把 message 完整唸出來" in text
+
+
+# ---- 病例討論：提問進行中，只有主持人能翻頁 ----
+
+TURN = "提問進行中，請主持人翻頁"
+HOST = "提問進行中，請主持人操作"
+NO_DECK = "提問進行中，先不回答簡報內容"
+ALWAYS_BLOCKED = [("next_page", {}, TURN), ("prev_page", {}, TURN), ("goto_page", {"page": 3}, TURN),
+                  ("play_deck", {"name": "D"}, HOST), ("end_deck", {}, HOST), ("close_source", {}, HOST),
+                  ("summarize_papers", {"numbers": [1]}, HOST), ("summarize_source", {}, HOST)]
+
+
+class CaseViewer:
+    """只記錄有沒有真的去打開原文。"""
+    def __init__(self):
+        self.shown = []
+
+    def show(self, card, kind):
+        self.shown.append(card)
+        return {"status": "ok"}
+
+    def close(self):
+        return {"status": "ok"}
+
+
+@pytest.mark.parametrize("name,args,message", ALWAYS_BLOCKED)
+def test_only_the_host_moves_slides_during_a_question(deck_state, name, args, message):
+    llm = FakeLLM(answered([]))
+    vt = make_tools(deck_state, llm)
+    ask_case(deck_state)
+    assert vt.handle(call(name, **args)) == {"status": "refused", "message": message}
+    assert deck_state.page == 0 and deck_state.presenting and deck_state.cases.is_open() and llm.calls == []
+
+
+def test_which_tools_are_left_to_the_host_during_a_question(deck_state):
+    vt = make_tools(deck_state, FakeLLM({}))
+    ask_case(deck_state)
+    blocked = {t["name"] for t in TOOLS if vt._case_gate(t["name"]) is not None}
+    assert blocked == {name for name, _, _ in ALWAYS_BLOCKED}
+
+
+@pytest.mark.parametrize("args", [{"question": "這個病人的診斷是什麼", "source": "deck"}, {"question": "這一頁的重點", "source": "page"},
+                                  {"question": "這份簡報的重點"}])
+def test_deck_content_is_not_answered_during_discussion(deck_state, args):
+    llm = FakeLLM(answered([card("x")]))
+    vt = make_tools(deck_state, llm)
+    ask_case(deck_state)
+    assert vt.handle(call("ask", **args)) == {"status": "refused", "message": NO_DECK}
+    assert llm.calls == []
+
+
+def test_summary_request_through_ask_is_also_for_the_host(deck_state):
+    vt = make_tools(deck_state, FakeLLM({}))
+    ask_case(deck_state)
+    assert vt.handle(call("ask", question="摘要第 2 篇")) == {"status": "refused", "message": HOST}
+
+
+def test_literature_works_during_discussion(deck_state, monkeypatch):
+    from xiaoshen.answering import Answer
+
+    vt = make_tools(deck_state, FakeLLM({}))
+    ask_case(deck_state)
+    asked = []
+    monkeypatch.setattr(vt.jobs, "ask", lambda q, route, refs, **k: asked.append((q, route)) or "j")
+    monkeypatch.setattr(vt.jobs, "wait_answer", lambda job: Answer("j", "q", "openevidence", "answered"))
+    assert vt.handle(call("ask", question="嬰兒低血鉀怎麼處理", source="openevidence"))["status"] == "answered"
+    assert asked == [("嬰兒低血鉀怎麼處理", "openevidence")]
+
+
+def test_deck_answer_is_not_read_or_opened_during_discussion(deck_state):
+    from xiaoshen.answering import Answer, Card
+
+    vt = make_tools(deck_state, FakeLLM({}))
+    vt.viewer = CaseViewer()
+    ask_case(deck_state)
+    for route, blocked in (("deck", True), ("page", True), ("openevidence", False)):
+        deck_state.answer = Answer("a", "q", route, "answered", cards=[Card("p", "x", "src")])
+        for name, args in (("read_answer", {}), ("show_source", {"card": 1})):
+            r = vt.handle(call(name, **args))
+            assert (r == {"status": "refused", "message": NO_DECK}) is blocked, (route, name)
+    assert vt.viewer.shown == [1]
+
+
+def test_voice_works_again_after_the_question(deck_state):
+    vt = make_tools(deck_state, FakeLLM({}))
+    ask_case(deck_state)
+    deck_state.cases.end()
+    assert vt.handle(call("next_page"))["status"] == "ok" and deck_state.page == 1
+
+
+@pytest.mark.parametrize("play", ["oe_confirm", "oe_waiting_quiz"])
+def test_finished_oe_deck_is_left_to_the_host_during_a_question(deck_state, monkeypatch, play):
+    from xiaoshen.answering import Answer
+
+    vt = make_tools(deck_state, FakeLLM({}))
+    ask_case(deck_state)
+    ans = Answer("j", "q", "openevidence", "answered")
+    ans.oe_deck, ans.oe_play, ans.oe_pages = "x.pdf", play, 3
+    monkeypatch.setattr(vt.jobs, "ask", lambda *a, **k: "j")
+    monkeypatch.setattr(vt.jobs, "wait_answer", lambda job: ans)
+    r = vt.handle(call("ask", question="嬰兒低血鉀怎麼處理", source="openevidence"))
+    # 這時語音不能播放，問「要播放嗎」只會害人白回答一次
+    assert r == {"status": "answered", "message": "OpenEvidence 的結果好了，請主持人按播放"}

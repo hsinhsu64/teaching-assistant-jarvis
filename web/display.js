@@ -110,6 +110,9 @@ function renderLight() {
   } else if (snap && snap.run && snap.run.status === "open") {
     lightEl.textContent = "● 派題中";
     lightEl.classList.add("quiz");
+  } else if (snap && snap.case) {
+    lightEl.textContent = "● 提問中";
+    lightEl.classList.add("quiz");
   } else {
     lightEl.textContent = "● 待命";
   }
@@ -167,7 +170,7 @@ function answerHtml(a) {
     // OE 簡報（§6.2c）：結果在簡報裡；還沒播時說明怎麼播（審查 I4：不留空白抽屜）
     const p = a.oe_deck.play;
     html += `<div class="card">OpenEvidence 的結果已做成簡報（${a.oe_deck.pages} 頁）${
-      p === "oe_playing" ? "，投影中" : p === "oe_waiting_quiz" ? "，收題後說「播放 OE 簡報」" : "，說「播放 OE 簡報」或按主持人畫面的按鈕"}</div>`;
+      p === "oe_playing" ? "，投影中" : snap.case ? "，請主持人按播放" : p === "oe_waiting_quiz" ? "，收題後說「播放 OE 簡報」" : "，說「播放 OE 簡報」或按主持人畫面的按鈕"}</div>`;
   } else if (a.status === "answered") {
     if (a.summary_zh) html += `<div class="ans-summary">${esc(a.summary_zh)}</div>`;
     // Gemini 一般知識：沒有文獻可驗證，用推導同樣的橘色框
@@ -187,6 +190,15 @@ function answerHtml(a) {
   return html;
 }
 
+// 病例討論的提問：學員口頭回答。還沒投影的追問與參考重點，伺服器本來就不會送來
+function caseHtml(c) {
+  const html = `<div class="head"><span>● 提問</span><span>第 ${c.number} 段／共 ${c.total} 段</span></div>
+    <div class="case-stage">${esc(c.stage_label)}</div><div class="card case-q">${esc(c.question)}</div>`;
+  const list = (title, texts) => !texts.length ? "" : `<div class="case-stage">${title}</div><div class="ans-list">` + texts.map((t, i) =>
+    `<div class="card"><span class="card-no">${i + 1}</span>${esc(t)}</div>`).join("") + `</div>`;
+  return html + list("追問", c.followups) + list("參考重點", c.points || []);  // 程式更新後還沒重開時，沒有 points
+}
+
 // 抽屜內容：播放中放進右側抽屜，主畫面時放進右欄（§6.0）
 function drawerContent(s) {
   if (s && s.drawer === "working" && s.answer_job) {
@@ -201,6 +213,7 @@ function drawerContent(s) {
       <div class="ans-list">${qs.map((q, i) => `<div class="card">${qs.length > 1 ? `<span class="card-no">${i + 1}</span>` : ""}${esc(q.text)}</div>`).join("")}</div>
       <div class="hide-hint">點這裡或按遙控器 B 收起</div>` };
   }
+  if (s && s.drawer === "case" && s.case) return { open: true, html: caseHtml(s.case) };
   if (s && s.drawer === "answer" && s.ai_answer) {
     return { open: true, html: answerHtml(s.ai_answer) + `<div class="hide-hint">點這裡或按遙控器 B 收起</div>` };
   }
@@ -316,7 +329,7 @@ function renderHud() {
 function renderHudRight(c) {
   const title = document.getElementById("hudRightTitle");
   if (c.open) {
-    title.textContent = snap.drawer === "teacher" ? "與會人員提問"
+    title.textContent = snap.drawer === "teacher" ? "與會人員提問" : snap.drawer === "case" ? "提問"
       : snap.drawer === "answer" || snap.drawer === "working" ? "回答（已驗證出處）" : "派題";
     hudRightEl.innerHTML = c.html;
     return;

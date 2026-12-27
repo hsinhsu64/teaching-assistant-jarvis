@@ -1,6 +1,6 @@
 """背景 AI 工作：回答與出題各一個工作槽，新工作取代舊工作，舊結果回來時丟棄。
 
-送出前先在本機做識別資訊檢查；命中就不送任何雲端。
+老師的問題先在本機檢查識別資訊，命中就不送任何雲端；簡報文字一律從 state.masks 拿（主持人確認過、已遮蔽）。
 所有例外都在執行緒內轉成畫面上的一行訊息，不外漏、不影響翻頁與作答。
 """
 
@@ -24,8 +24,9 @@ from .llm import LLM
 from .oe_client import BLOCKED_MSG, ask_openevidence
 from .phi import find_phi
 from .quizgen import MAX_N, MIN_N, generate_questions
+from .case_ai import suggest_points
+from .mask_desk import NOT_CONFIRMED
 from .results import answer_from_abstracts, answer_from_list, is_results_base
-from .slide_ocr import OCR_MARK
 from .source_text import SourceUnreadable
 from .summary import SummaryError, summarize
 from .summary_deck import summary_filename
@@ -34,6 +35,7 @@ from .card import render_card
 from .fulltext import MIN_TITLE_CHARS, NeedsFallback, find_library_pdf, norm_title
 from .oe_deck import oe_deck_filename, render_oe_deck
 from .answering import clarify_question
+from .slide_ocr import image_heavy_pages
 from .state import AppState
 from .vocabulary import deck_terms
 
@@ -155,14 +157,10 @@ class JobRunner:
     def sources(self, route: str, ref_names: list[str]) -> list[Source]:
         """依路線組出（標籤, 逐頁文字）。找不到資料時拋 ValueError（訊息給主持人看）。"""
         if route in ("deck", "page"):
-            deck = self.state.answer_deck  # 摘要簡報不當作出處（§6.2b）
-            if deck is None:
+            if self.state.answer_deck is None:  # 摘要簡報不當作出處（§6.2b）
                 raise ValueError("目前沒有開啟簡報")
-            ocr = self.state.page_ocr
-            pages = [deck.page_text(i) + (f"\n{OCR_MARK}\n{ocr[i]}" if ocr.get(i) else "")
-                     for i in range(deck.page_count)]
             # 「目前這一頁」也送整份簡報（以該頁為主，可引用其他頁的規則），焦點頁由 ask() 指定
-            return [(DECK_LABEL, pages)]
+            return [(DECK_LABEL, self.state.masks.pages())]
         if route == "references":
             if ref_names:
                 missing = [n for n in ref_names if n not in self.library.docs]
@@ -180,8 +178,8 @@ class JobRunner:
 
     def _vocabulary(self) -> list[str]:
         """今天簡報的專有名詞＋參考資料檔名（給語音問題校正用）。"""
-        deck = self.state.answer_deck
-        terms = deck_terms([deck.page_text(i) for i in range(deck.page_count)]) if deck else []
+        masks = self.state.masks
+        terms = deck_terms(masks.pages(ocr=False)) if masks.confirmed() else []
         return terms + [n for n in self.library.docs if n not in terms]
 
     def ask(self, text: str, route: str, ref_names: list[str], spoken: bool = False,
@@ -194,6 +192,7 @@ class JobRunner:
             return ""
         job_id = uuid.uuid4().hex[:8]
         st = self.state
+        text = st.masks.text(text)  # 問題裡的病人姓名換成代號：外部搜尋也用這一句
         if route == "page" and st.summary_path is not None:
             route = "deck"  # 摘要簡報播放中問「這頁」：改查今天的簡報（§6.2b）
         focus_page = st.page + 1 if route == "page" else None  # 問的當下的頁，不是查詢完成時的頁
@@ -244,7 +243,7 @@ class JobRunner:
         st = self.state
         with st.lock:
             st.answer_job = {"id": job_id, "kind": "answer", "label": label, "route": route, "started_at": time.time()}
-            if not st.run_is_open():
+            if not st.run_is_open() and not st.cases.keeps_drawer(route):
                 st.drawer = "working"
         st._changed()
 
@@ -260,10 +259,11 @@ class JobRunner:
                 st.results_base = ans
             st.figure_zoom = None
             st.answer_job = None
-            if not st.run_is_open():
+            if not st.run_is_open() and not st.cases.keeps_drawer(ans.route):
                 st.drawer = "answer"
             if ans.oe_deck:
                 self._place_oe_deck(ans)
+            st.cases.note_lookup(ans)
         self._publish(job_id, ans)
         st._changed()
         if ans.status == "answered" and ans.cards and not ans.oe_deck:
@@ -291,6 +291,7 @@ class JobRunner:
             return {"status": "no_results"}
         if self._phi_blocked(question):
             return {"status": "blocked"}
+        question = self.state.masks.text(question)
         job_id = uuid.uuid4().hex[:8]
         drawer_before = self.state.drawer
         self._start_answer_job(job_id, question, base.route)
@@ -317,6 +318,7 @@ class JobRunner:
         base = self.state.results_base
         if base is None or self._phi_blocked(question):
             return ""
+        question = self.state.masks.text(question)
         job_id = uuid.uuid4().hex[:8]
         self._start_answer_job(job_id, question, base.route)
 
@@ -334,7 +336,7 @@ class JobRunner:
     def propose_spoken(self, text: str):
         """語音問題送外部搜尋前要給使用者確認的版本：先校正聽錯的醫學名詞（§5.4，2026-11-06）。"""
         fast = (self.config.model_fallbacks or [self.config.model_answer])[0]
-        return interpret_spoken(text, self._vocabulary(), self.llm, fast)
+        return interpret_spoken(self.state.masks.text(text), self._vocabulary(), self.llm, fast)
 
     def _interpret(self, job_id: str, text: str, route: str) -> tuple[str, Answer | None]:
         """語音問題校正聽錯的醫學名詞。回傳（校正後問題, 沒把握時的反問回答）。"""
@@ -468,7 +470,7 @@ class JobRunner:
         st = self.state
         parts = []
         if st.deck is not None and st.summary_path is None:
-            parts.append(f"目前投影：{st.deck.name} 第 {st.page + 1} 頁")
+            parts.append(f"目前投影：{DECK_LABEL} 第 {st.page + 1} 頁")  # 檔名可能有病人姓名，不送
         if st.answer is not None and st.answer.status == "answered":
             parts.append(f"最近一次回答：{st.answer.summary_zh}")
         return "；".join(parts)
@@ -493,12 +495,12 @@ class JobRunner:
         return ans
 
     def _place_oe_deck(self, ans: Answer) -> None:
-        """呼叫端持有 state lock。沒在播簡報 → 直接播；正在播 → 先問；派題中 → 先等。"""
+        """呼叫端持有 state lock。沒在播簡報 → 直接播；正在播 → 先問；大家作答中 → 先等；病例提問中 → 等主持人按。"""
         st = self.state
         path = Path(ans.oe_deck)
         if st.run_is_open():
             st.oe_pending, ans.oe_play = path, "oe_waiting_quiz"
-        elif st.presenting and st.temp_kind is None:
+        elif (st.presenting and st.temp_kind is None) or st.cases.is_open():
             st.oe_pending, ans.oe_play = path, "oe_confirm"
         else:
             st.drawer = "hidden"
@@ -705,6 +707,7 @@ class JobRunner:
             return ""
         if n == 1 and not focus:
             focus = self._auto_focus()
+        focus = self.state.masks.text(focus)
         job_id = uuid.uuid4().hex[:8]
         st = self.state
         with st.lock:
@@ -741,6 +744,9 @@ class JobRunner:
         if self._last_quiz is None or not any(q.id == qid for q in self.state.drafts):
             raise LookupError("找不到這題草稿")
         srcs, focus = self._last_quiz
+        mask = self.state.masks.text  # 出題之後主持人可能又補了姓名
+        srcs = [(label, [mask(p) for p in pages] if label == DECK_LABEL else pages) for label, pages in srcs]
+        focus = mask(focus)
         job_id = uuid.uuid4().hex[:8]
         st = self.state
         with st.lock:
@@ -766,6 +772,79 @@ class JobRunner:
 
         self._spawn(work)
         return job_id
+
+    # ---- 病例討論 ----
+
+    def _wait_slide_images(self, wanted: Callable[[], bool], timeout: float) -> None:
+        """等投影片圖片辨識完；主持人還沒確認圖片就不等。wanted() 變成 False（工作已取消）也停。"""
+        st, end = self.state, time.time() + timeout
+        while time.time() < end and wanted():
+            with st.lock:
+                done = st.ocr_progress
+                if st.ocr_confirm is not None:
+                    return
+            if done and done["done"] + done.get("failed", 0) >= done["total"]:
+                return
+            time.sleep(0.05)
+
+    def _unread_images(self, deck) -> list[int]:
+        """圖片還沒辨識（沒確認、還在辨識、或辨識失敗）的頁，從 1 起算。"""
+        st = self.state
+        if st.ocr_confirm is not None:
+            return list(st.ocr_confirm["pages"])
+        return [i + 1 for i in image_heavy_pages(deck) if i not in st.page_ocr]
+
+    def suggest_case(self, replace: bool = False, ocr_wait: float = 120) -> str:
+        """讀病例簡報，建議在哪幾頁提問；結果只放進草稿。送出的是遮蔽後的文字。"""
+        st, desk = self.state, self.state.cases
+        if not desk.enabled:
+            raise RuntimeError("病例討論沒有打開")
+        deck = st.answer_deck
+        if deck is None:
+            raise RuntimeError("目前沒有開啟簡報")
+        if not st.masks.confirmed(deck):
+            raise RuntimeError(NOT_CONFIRMED)
+        job_id = uuid.uuid4().hex[:8]
+        with st.lock:
+            if desk.drafts and not replace:
+                raise RuntimeError("還有沒核准的草稿")
+            before = {p.id for p in desk.drafts}
+            desk.job = {"id": job_id, "started_at": time.time()}
+        st._changed()
+
+        def mine() -> bool:  # 換簡報、關掉開關、又按一次，都會換掉 job
+            return (desk.job or {}).get("id") == job_id and st.answer_deck is deck
+
+        def work() -> None:
+            t0 = time.time()
+            points, status = None, "ok"
+            try:
+                self._wait_slide_images(mine, ocr_wait)
+                pages, unread = st.masks.pages(deck), self._unread_images(deck)
+                if not mine():  # 確認剛才讀的就是這份簡報
+                    return self._log_suggest("dropped", 0, t0)
+                points, notes = suggest_points(pages, self.llm, self.config.model_quiz, self.config.max_reference_chars)
+                if unread:
+                    notes.append(f"第 {'、'.join(map(str, unread))} 頁的圖片還沒辨識，建議沒有用到")
+            except Exception as e:
+                points, notes, status = None, [f"建議提問失敗：{e or e.__class__.__name__}"], "error"
+            with st.lock:
+                if not mine():
+                    return self._log_suggest("dropped", 0, t0)
+                desk.job = None
+                if points:
+                    added = [p for p in desk.drafts if p.id not in before]  # 等待時老師自己加的留著
+                    desk.put_drafts(points + added, notes)
+                else:
+                    desk.notes = notes
+            self._log_suggest(status, len(points or []), t0)
+            st._changed()
+
+        self._spawn(work)
+        return job_id
+
+    def _log_suggest(self, status: str, points: int, t0: float) -> None:
+        eventlog.log("case_suggest", status=status, points=points, seconds=round(time.time() - t0, 1))
 
 
 def _cites_paper(oe, ref: dict) -> bool:

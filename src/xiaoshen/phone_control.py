@@ -21,6 +21,7 @@ TEACHER_SECONDS = 15        # 「詢問老師」同一支手機兩題之間
 NAV_SECONDS = 0.5           # 翻頁最快間隔（全部手機合計）
 PLAY_SECONDS = 3.0          # 播放／結束最快間隔（全部手機合計）
 PAUSED = "主持人已暫停手機投影控制"
+CASE_OPEN = "提問進行中，請主持人操作"  # 病例討論提問時只有主持人能翻頁
 SEARCH_OFF = "主持人未開放手機搜尋文獻"
 PHONE_ROUTES = ("openevidence",)  # 「搜尋網路」只查文獻（2026-11-05 修訂）
 TODAY = "今天的簡報"
@@ -107,27 +108,31 @@ class PhoneControl:
     def view(self) -> dict:
         st = self.state
         deck = st.deck
-        quiz = st.run_is_open()  # 派題中不給播放選項（播放會收起題目與 QR，審查 I1）
+        case = st.cases.is_open()
+        quiz = st.run_is_open()  # 作答中不給播放選項（播放會收起題目與 QR，審查 I1）
         return {
             "app": persona.app_info(),
             "paused": not st.phone_control_enabled,
             "control_enabled": st.phone_control_enabled,
             "search_enabled": st.phone_search_enabled,
             "quiz_open": quiz,
+            "case_open": case,
             "presenting": st.presenting,
             "page": st.page + 1 if deck else 0,
             "page_count": deck.page_count if deck else 0,
             "deck": deck.name if deck else "",
             "temp_kind": st.temp_kind,
-            "decks": [] if quiz else [p.stem for p in st.deck_paths],
-            "has_oe": not quiz and (st.oe_pending is not None or "oe" in st.last_temp),
-            "has_summary": not quiz and "summary" in st.last_temp,
+            "decks": [] if quiz or case else [p.stem for p in st.deck_paths],
+            "has_oe": not quiz and not case and (st.oe_pending is not None or "oe" in st.last_temp),
+            "has_summary": not quiz and not case and "summary" in st.last_temp,
         }
 
     def nav(self, action: str, page: int | None = None) -> dict:
         st = self.state
         if not st.phone_control_enabled:
             return _msg("paused", PAUSED)
+        if st.cases.is_open():
+            return _msg("refused", CASE_OPEN)
         if not st.presenting or st.deck is None:
             return _msg("error", "目前不在簡報中")
         if self._throttled("_last_nav", NAV_SECONDS):
@@ -150,6 +155,8 @@ class PhoneControl:
         st = self.state
         if not st.phone_control_enabled:
             return _msg("paused", PAUSED)
+        if st.cases.is_open():
+            return _msg("refused", CASE_OPEN)
         if st.run_is_open():
             return _msg("refused", "作答進行中，暫不開放播放")
         if st.presenting:
@@ -184,6 +191,8 @@ class PhoneControl:
         st = self.state
         if not st.phone_control_enabled:
             return _msg("paused", PAUSED)
+        if st.cases.is_open():
+            return _msg("refused", CASE_OPEN)
         if not st.presenting:
             return _msg("error", "目前不在簡報中")
         if self._throttled("_last_end", PLAY_SECONDS):

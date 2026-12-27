@@ -12,7 +12,6 @@ _PATTERNS = [
     re.compile(r"病[歷历][號号]?\s*[:：]?\s*\d{6,10}(?!\d)"),  # 病歷號（含語音逐字稿的簡體字）
     re.compile(r"(?<![\d.])09\d{2}[-\s]?\d{3}[-\s]?\d{3}(?!\d)"),       # 手機（可含空白）
     re.compile(r"(?<![\d.])0\d{1,2}[-\s]?\d{6,8}(?!\d)"),               # 市話
-    re.compile(r"(?<![\d.])\d{2,4}\s*[/\-年.]\s*\d{1,2}\s*[/\-月.]\s*\d{1,2}\s*日?(?![\d.])"),  # 完整生日
     re.compile(r"(?<![\d.])\d{1,2}[A-Za-z]?\d{0,2}\s*床"),              # 床號
     re.compile(r"床[號号]\s*\d+"),
     re.compile(r"(?i)\bbed\s*(?:no\.?|#)?\s*\d+[A-Za-z]?\d*"),          # bed 12
@@ -29,7 +28,7 @@ _PATTERNS = [
 
 
 # 每條規則的類別（和 _PATTERNS 一一對應）：會議記錄去識別時決定代號（〔病歷號1〕、〔電話1〕…）
-_KINDS = ["id", "chart", "phone", "phone", "birthday", "bed", "bed", "bed", "bed", "chart", "chart", "bed", "bed"]
+_KINDS = ["id", "chart", "phone", "phone", "bed", "bed", "bed", "bed", "chart", "chart", "bed", "bed"]
 assert len(_KINDS) == len(_PATTERNS)
 
 
@@ -56,17 +55,27 @@ def ward_words() -> tuple[str, ...]:
     return _ward_words
 
 
+# 遮蔽後的代號（deid.py、masking.py 產生）不是識別資訊：〔床號1〕不能被「床號＋數字」命中
+CODE = re.compile(r"〔(?:病歷號|身分證|電話|生日|床號|其他)\d+〕")
+
+
+def find_phi_spans(text: str) -> list[tuple[int, int, str, str]]:
+    """回傳命中的（起, 迄, 識別資訊的片段, 類別）；起迄是整段命中的位置，同一處可能被好幾條規則命中。"""
+    text = CODE.sub(lambda m: " " * len(m.group(0)), text)
+    rules = list(zip(_PATTERNS, _KINDS)) + ([(_ward_rule, "bed")] if _ward_rule is not None else [])
+    return [(*m.span(), m.group("phi") if "phi" in pattern.groupindex else m.group(0), kind)
+            for pattern, kind in rules for m in pattern.finditer(text)]
+
+
 def find_phi_kinds(text: str) -> list[tuple[str, str]]:
-    """回傳命中的（片段, 類別）（去重、保留順序）；類別 id／chart／phone／birthday／bed。"""
+    """回傳命中的（片段, 類別）（去重、保留順序）；類別 id／chart／phone／bed。日期不算識別資訊。"""
     hits: list[tuple[str, str]] = []
     seen: set[str] = set()
-    rules = list(zip(_PATTERNS, _KINDS)) + ([(_ward_rule, "bed")] if _ward_rule is not None else [])
-    for pattern, kind in rules:
-        for m in pattern.finditer(text):
-            s = (m.group("phi") if "phi" in pattern.groupindex else m.group(0)).strip()
-            if s and s not in seen:
-                seen.add(s)
-                hits.append((s, kind))
+    for _, _, part, kind in find_phi_spans(text):
+        s = part.strip()
+        if s and s not in seen:
+            seen.add(s)
+            hits.append((s, kind))
     return hits
 
 

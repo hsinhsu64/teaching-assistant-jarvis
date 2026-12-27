@@ -130,6 +130,43 @@
     .src:empty { display: none; }
     .err { color: #8a5a00; }
     .draft { border: 1px solid #e1e6ec; border-radius: 8px; padding: 10px; margin-bottom: 8px; }
+    #ocrConfirm.draft, #deckMask.draft { margin: 10px 0 0; }
+    #deckMask input[type="text"] { width: 100%; margin: 4px 0; }
+    #deckMask.draft > label { display: block; margin-top: 8px; }
+    #maskItems label { display: flex; gap: 8px; align-items: baseline; margin: 4px 0; }
+    #maskItems label > span:last-child { margin-left: auto; }
+    #maskPreview { max-height: 320px; overflow: auto; white-space: pre-wrap; font: inherit; font-size: 13px;
+      background: #f6f8fa; border-radius: 6px; padding: 8px; margin: 8px 0 0; }
+    #maskPreview:empty { display: none; }
+    /* 病例討論：會前準備 */
+    #caseMsg:empty, #caseNotes:empty { display: none; }
+    #caseDrafts .draft > label, #caseDrafts .draft > .kp { display: block; margin-top: 8px; font-size: 13px; color: var(--muted); }
+    #caseDrafts input[type=text], #caseDrafts textarea { font: inherit; color: var(--ink); width: 100%; padding: 6px 8px; margin-top: 3px;
+      border: 1px solid #c9d2dc; border-radius: 6px; min-height: 0; }
+    #caseLive { border-bottom: 1px solid #dde3ea; margin-bottom: 10px; padding-bottom: 10px; }
+    #caseLive button:disabled { background: #d3d9e0; color: #7d8a98; }
+    #caseLive .q { font-weight: 600; margin: 2px 0 4px; overflow-wrap: anywhere; }
+    #caseLive .kp { margin-top: 10px; font-size: 14px; }
+    #caseLive textarea { width: 100%; box-sizing: border-box; font: inherit; padding: 6px 8px; min-height: 2.6em; field-sizing: content; }
+    #caseLive textarea:read-only { background: #eef5ff; }
+    #caseKeys { overflow-wrap: anywhere; }
+    /* 現場按鈕固定一排，窄的視窗與手機就縮小；第一顆的字會換，寬度固定，旁邊的才不會移位 */
+    #caseLive { container-type: inline-size; }
+    #caseBar { flex-wrap: nowrap; }
+    #caseBar button { white-space: nowrap; }
+    #caseAsk { min-width: 6.2em; }
+    #caseKeysShow { min-width: 8.5em; }
+    @container (max-width: 440px) {
+      #caseBar { gap: 5px; }
+      #caseBar button { flex: 1 1 auto; min-width: 0; padding-left: 4px; padding-right: 4px; font-size: 14px; }
+    }
+    .follow, .point { display: flex; gap: 8px; align-items: flex-start; margin: 6px 0; }
+    .follow > div, .point > div { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+    .point button { white-space: nowrap; min-width: 6.5em; }
+    .point button:disabled { background: #d3d9e0; color: #7d8a98; }
+    .follow button { min-width: 4.6em; }
+    #caseDrafts .warn { margin-top: 8px; font-size: 13px; }
+    .stale { color: var(--fail); font-size: 13px; }
     button.danger { background: var(--fail); color: #fff; }
     #quitConfirm { display: none; align-items: center; gap: 10px; flex-wrap: wrap; padding: 10px 16px; background: #fdecec; border-bottom: 1px solid #f0b8b8; color: #7a1f1f; }
     #quitConfirm.show { display: flex; }
@@ -230,6 +267,8 @@
           <button id="next" class="secondary">下一頁 ▶</button>
         </div>
         <div id="ocr" class="src"></div>
+        <div id="deckMask"></div>
+        <div id="ocrConfirm"></div>
       </section>
       <section id="secPhone">
         <h2>手機操作<small>學員掃投影幕右下角的 QR Code 連線</small></h2>
@@ -335,6 +374,41 @@
         <h2>與會人員提問<small>手機「詢問老師」，只有你看得到</small></h2>
         <div id="teacherList"><p class="muted">還沒有提問</p></div>
       </section>
+      <details id="secCase" class="fold">
+        <summary>病例討論<span id="caseStatus" class="fold-status"></span></summary>
+        <div class="fold-body">
+        <p class="src">教學用。姓名與病歷號送給 AI 之前會換成代號：請先在「簡報」區確認（程式認不出姓名，要自己填）。圖片裡的字請先自己遮掉。</p>
+        <div id="casePrep" style="display:none">
+          <div id="caseLive" style="display:none">
+            <div id="caseHead"></div>
+            <div id="caseBar" class="row top">
+              <button id="caseAsk">發出提問</button>
+              <button id="caseKeysShow">投影參考重點</button>
+              <button id="caseNext">下一段</button>
+              <button id="caseEnd" class="secondary">結束提問</button>
+            </div>
+            <div id="caseNotice" class="err" role="status"></div>
+            <div id="caseKeys"></div>
+            <div id="caseFollow"></div>
+            <div id="caseLookup" class="kp" style="display:none">
+              <label for="caseSearch">查文獻（結果會投影；請用一般性問題，不要寫這個病人的年齡或數值）</label>
+              <textarea id="caseSearch" rows="2" maxlength="300"></textarea>
+              <div class="row"><button id="caseSearchGo" class="secondary">查文獻</button></div>
+            </div>
+          </div>
+          <div id="caseMsg" class="err" role="status"></div>
+          <div class="row top">
+            <button id="caseSuggest">讀簡報，建議提問</button>
+            <button id="caseAdd" class="secondary">新增提問</button>
+            <button id="caseEdit" class="secondary">修改已核准的提問</button>
+          </div>
+          <div id="caseNotes" class="muted"></div>
+          <div id="caseDrafts"></div>
+          <div class="row"><button id="caseApprove">核准這些提問</button></div>
+          <div id="casePoints"></div>
+        </div>
+        </div>
+      </details>
       <details id="secQuiz" class="fold">
         <summary>出題與作答<span id="quizSummary" class="fold-status"></span></summary>
         <div class="fold-body">

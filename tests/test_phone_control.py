@@ -459,3 +459,23 @@ def test_play_unconverted_pptx_from_phone(hud_state, make_pdf):
     assert r["status"] == "converting" and "好了會自動播放" in r["message"]
     hud_state._convert_thread.join(5)
     assert hud_state.presenting and hud_state.deck.name == "New"
+
+
+def test_phone_cannot_move_slides_during_a_question(hud_state):
+    from fakes import ask_case
+
+    st, jobs = hud_state, FakeJobs()
+    pc = PhoneControl(st, jobs, clock=lambda: 100.0)
+    st.play(st.deck.path)
+    assert pc.view()["case_open"] is False and pc.view()["decks"] == ["D"]
+    refused = {"status": "refused", "message": "提問進行中，請主持人操作"}
+    ask_case(st)
+    for r in (pc.nav("next"), pc.nav("goto", 3), pc.play("deck", "D"), pc.end()):
+        assert r == refused
+    assert st.page == 0 and st.presenting
+    v = pc.view()
+    assert v["case_open"] is True and not v["quiz_open"] and v["decks"] == [] and not v["has_oe"] and not v["has_summary"]
+    assert pc.ask("a", "嬰兒低血鉀怎麼處理？", "openevidence")["status"] == "ok"  # 依主持人的開關
+    st.phone_search_enabled = False
+    assert pc.ask("b", "嬰兒低血鉀怎麼處理？", "openevidence")["status"] == "off"
+    assert pc.teacher("a", "想問老師")["status"] == "ok"

@@ -177,6 +177,27 @@ def test_local_next_page_in_standby(state, run):
     run(go())
 
 
+def test_local_page_words_pause_during_a_case_question(state, run):
+    from fakes import ask_case
+
+    async def go():
+        ask_case(state)
+        rig = Rig(state, FakeLiveBackend())
+        await rig.start()
+        for word in ("下一頁", "上一頁"):
+            rig.detector.pending = [word]
+            await rig.push()
+        assert state.page == 0 and state.cases.notice == "提問中，語音翻頁暫停"
+        assert state.snapshot("host")["cases"]["notice"] == "提問中，語音翻頁暫停"
+        state.cases.end()
+        assert state.cases.notice == ""
+        rig.detector.pending = ["下一頁"]
+        await rig.push()
+        assert state.page == 1
+        await rig.close()
+    run(go())
+
+
 def test_local_prev_page_in_standby(state, run):
     # 「上一頁」和「下一頁」一樣，不叫喚醒詞也能在本機翻
     async def go():

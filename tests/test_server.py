@@ -890,3 +890,207 @@ def test_host_phone_button_in_header():
     js = (REPO_ROOT / "web" / "host.js").read_text(encoding="utf-8")
     assert "收回 QR Code" in js and "hostPhoneClose" not in js
     assert "/api/host-phone/revoke" not in js and "解除主持人手機" not in js
+
+
+# ---- 新簡報的圖片先確認再送辨識 ----
+
+def test_ocr_confirm_route(control_client, phone_client, state):
+    r = control_client.post("/api/ocr/confirm", json={"version": state.deck_version})
+    assert r.json() == {"ok": False}  # 沒有在等確認
+    state.ocr_confirm = {"pages": [2]}
+    assert control_client.post("/api/ocr/confirm", json={"version": "old"}).json() == {"ok": False}
+    assert control_client.post("/api/ocr/confirm", json={"version": state.deck_version}).json() == {"ok": True}
+    assert state.deck.content_hash in state.ocr_confirmed
+    assert phone_client.post("/api/ocr/confirm", json={"version": state.deck_version}).status_code in (404, 405)
+
+
+def test_host_page_asks_before_reading_slide_images(control_client):
+    assert 'id="ocrConfirm"' in control_client.get("/host").text
+    js = control_client.get("/static/host.js").text
+    assert "/api/ocr/confirm" in js and "確認已遮住姓名與病歷號" in js
+
+
+def test_host_page_asks_what_to_mask(control_client):
+    html, js = control_client.get("/host").text, control_client.get("/static/host.js").text
+    assert 'id="deckMask"' in html
+    assert "/api/deck-mask/preview" in js and "請到電腦上確認" in js
+
+
+def test_decks_come_from_one_folder_only(control_client, state, tmp_path):
+    """簡報只有「簡報」資料夾一個位置：沒有另外的病例資料夾、按鈕、標示或同步提醒。"""
+    from pathlib import Path
+    from xiaoshen.config import load_config
+
+    html, js = control_client.get("/host").text, control_client.get("/static/host.js").text
+    assert "caseFolder" not in html + js and "case-folder" not in js and "（本機）" not in js and "maskCloud" not in js
+    assert control_client.post("/api/case-folder/open").status_code in (404, 405)
+    decks = control_client.get("/api/decks").json()
+    assert decks and all(set(d) == {"name", "path"} for d in decks)
+    assert {Path(d["path"]).parent for d in decks} == {state.config.folder("簡報")}
+    assert "cloud" not in control_client.get("/api/deck-mask").json()
+    assert not hasattr(load_config(tmp_path / "none.toml"), "case_folder")
+
+
+# ---- 病例討論：會前準備 ----
+
+def _events(tmp_path):
+    return [json.loads(l) for f in tmp_path.glob("*.jsonl") for l in f.read_text(encoding="utf-8").splitlines()]
+
+
+def test_case_prepare_routes(control_client, state):
+    c = control_client
+    assert c.post("/api/case/drafts/add", json={"page": 1, "stage": "summary"}).status_code == 409  # 還沒打開
+    assert c.post("/api/case/enabled", json={"enabled": True}).json() == {"enabled": True}
+    pid = c.post("/api/case/drafts/add", json={"page": 1, "stage": "summary"}).json()["id"]
+    r = c.post("/api/case/approve")
+    assert r.status_code == 422 and r.json() == {"problems": ["第 1 頁的提問是空的"]}
+    body = {"id": pid, "page": 3, "stage": "differential", "question": "請寫下前 3 個鑑別診斷",
+            "key_points": [{"text": "低血鉀"}], "followups": ["還缺什麼？"], "answer_terms": ["Gitelman"]}
+    assert c.post("/api/case/drafts/update", json=body).json() == {"ok": True}
+    assert c.post("/api/case/drafts/update", json={"id": pid, "question": "只改問題"}).json() == {"ok": True}
+    d = c.get("/api/state?audience=host").json()["cases"]["drafts"][0]
+    assert (d["page"], d["question"], d["followups"], d["answer_terms"]) == (3, "只改問題", ["還缺什麼？"], ["Gitelman"])
+    assert c.post("/api/case/drafts/update", json={"id": pid, "stage": "nope"}).status_code == 422
+    assert c.post("/api/case/drafts/update", json={"id": "missing", "question": "q"}).status_code == 404
+    assert c.post("/api/case/approve").json() == {"ok": True}
+    assert c.post("/api/case/drafts/edit").json() == {"ok": True}
+    assert c.post("/api/case/drafts/edit").status_code == 409
+    copy = state.cases.drafts[0].id
+    assert c.post("/api/case/drafts/remove", json={"id": copy}).json() == {"ok": True}
+    assert c.post("/api/case/drafts/remove", json={"id": copy}).status_code == 404
+    assert [p.question for p in state.cases.points] == ["只改問題"]
+
+
+def test_case_routes_are_not_on_the_phone_app(phone_client):
+    for path in ["/api/case/enabled", "/api/case/points", "/api/case/approve", "/api/case/drafts/add", "/api/case/drafts/edit"]:
+        assert phone_client.post(path, json={"enabled": True}).status_code in (404, 405), path
+
+
+def test_case_switch_is_logged(control_client, tmp_path):
+    from xiaoshen import eventlog
+
+    eventlog.configure(tmp_path)
+    try:
+        control_client.post("/api/case/enabled", json={"enabled": True})
+        control_client.post("/api/case/enabled", json={"enabled": False})
+    finally:
+        eventlog.configure(None)
+    assert [(r["event"], r["enabled"]) for r in _events(tmp_path)] == [("case_enabled", True), ("case_enabled", False)]
+
+
+def test_case_suggest_route(state):
+    from fakes import FakeLLM
+    from xiaoshen.jobs import JobRunner
+    from xiaoshen.library import Library
+
+    llm = FakeLLM({"points": []})
+    jr = JobRunner(state, llm, state.config, Library(state.config.folder("參考資料")))
+    state.ocr_progress = {"done": 0, "total": 0}
+    with TestClient(create_control_app(state, Hub(), jr)) as c:
+        assert c.post("/api/case/suggest", json={}).status_code == 409  # 開關沒打開
+        c.post("/api/case/enabled", json={"enabled": True})
+        assert c.post("/api/case/suggest", json={}).json()["job"]
+        jr.wait_idle()
+        c.post("/api/case/drafts/add", json={"page": 1, "stage": "summary"})
+        assert c.post("/api/case/suggest", json={}).status_code == 409  # 還有草稿
+        assert c.post("/api/case/suggest", json={"replace": True}).json()["job"]
+        jr.wait_idle()
+    assert len(llm.calls) == 2
+
+
+def test_host_page_has_case_section(control_client):
+    html = control_client.get("/host").text
+    assert 'id="secCase"' in html and "會換成代號" in html and "認不出姓名" in html
+    assert "caseToggle" not in html + control_client.get("/static/host.js").text  # 用左邊的箭頭展開就好
+
+
+@pytest.fixture
+def case_state(state):
+    """開關打開、第 1 頁核准一個鑑別診斷提問。"""
+    from fakes import case_point
+
+    state.cases.set_enabled(True)
+    state.cases.put_drafts([case_point(page=1, answer_terms=[])], [])
+    assert state.cases.approve() == []
+    return state
+
+
+def test_case_live_routes(control_client, case_state, tmp_path):
+    from xiaoshen import eventlog
+
+    c = control_client
+    assert c.post("/api/case/show").status_code == 409
+    eventlog.configure(tmp_path / "log")
+    try:
+        assert c.post("/api/case/ask").json() == {"ok": True}
+        assert c.post("/api/case/ask").status_code == 409
+        c.post("/api/drawer/hide")
+        assert c.post("/api/case/show").json() == {"ok": True}
+        assert c.get("/api/state").json()["drawer"] == "case"
+        assert c.post("/api/case/end", json={"next": True}).json() == {"ok": True}
+        assert c.post("/api/case/end", json={}).json() == {"ok": True}  # 重複按不出錯
+    finally:
+        eventlog.configure(None)
+    assert c.get("/api/state").json()["page"] == 1
+    c.post("/api/quiz/reveal")
+    assert c.post("/api/case/ask").status_code == 404  # 第 2 頁沒有提問
+    rows = [r for r in _events(tmp_path / "log") if r["event"].startswith("case_")]
+    assert [(r["event"], r.get("page"), r.get("followups"), r.get("key_points")) for r in rows] == [
+        ("case_ask", 1, None, None), ("case_end", None, 0, 0)]
+
+
+def test_ask_route_takes_a_question_from_the_list(control_client, case_state):
+    c = control_client
+    c.post("/api/nav", json={"action": "goto", "page": 2})
+    assert c.post("/api/case/ask", json={"id": "gone"}).status_code == 404
+    assert c.post("/api/case/ask", json={"id": case_state.cases.points[0].id}).json() == {"ok": True}
+    s = c.get("/api/state").json()
+    assert s["page"] == 0 and s["drawer"] == "case"
+
+
+def test_host_still_turns_pages_during_a_question(control_client, case_state):
+    c = control_client
+    c.post("/api/case/ask")
+    case_state.cases.notice = "提問中，語音翻頁暫停"
+    pages = [c.post("/api/nav", json=b).json()["page"] for b in ({"action": "next"}, {"action": "prev"}, {"action": "goto", "page": 2})]
+    assert pages == [1, 0, 2] and case_state.cases.is_open() and case_state.drawer == "case"
+    assert case_state.cases.notice == ""  # 主持人自己翻頁了，提示就不用再留
+
+
+def test_students_answer_aloud_not_on_their_phones(control_client, case_state, phone_client):
+    """學員口頭回答：手機沒有作答的地方，主持人也沒有「停止收回覆」這一步。"""
+    before = phone_client.get(f"/api/phone/state?t={case_state.token}&cid=a").json()
+    case_state.cases.ask()
+    assert phone_client.get(f"/api/phone/state?t={case_state.token}&cid=a").json() == before == {"run": None}
+    assert phone_client.post("/api/phone/case", json={"t": case_state.token}).status_code in (404, 405)
+    for path in ("/api/case/stop", "/api/case/regroup", "/api/case/point"):
+        assert control_client.post(path, json={}).status_code in (404, 405), path
+    host, display = control_client.get("/static/host.js").text, control_client.get("/static/display.js").text
+    phone, page = control_client.get("/static/phone.js").text, control_client.get("/host").text
+    assert "收回覆" not in host + display + phone + page and "caseStop" not in host + page and "caseQ" not in phone
+    assert "qrBlock" not in display.split("function caseHtml", 1)[1].split("\n}", 1)[0]
+
+
+def test_followups_can_be_projected(control_client, case_state):
+    c = control_client
+    host = lambda: c.get("/api/state?audience=host").json()["case"]
+    assert c.post("/api/case/followup", json={"text": "為什麼？", "shown": True}).status_code == 409  # 還沒發出提問
+    c.post("/api/case/ask")
+    assert c.post("/api/case/followup", json={"text": " ", "shown": True}).status_code == 422
+    r = c.post("/api/case/followup", json={"text": "病歷號 1234567？", "shown": True}).json()
+    assert r == {"ok": False, "phi": ["病歷號"]} and host()["followups"] == []
+    assert c.post("/api/case/followup", json={"text": "為什麼？", "shown": True}).json() == {"ok": True, "phi": []}
+    assert c.get("/api/state").json()["case"]["followups"] == ["為什麼？"]
+    c.post("/api/case/followup", json={"text": "為什麼？", "shown": False})
+    assert host()["followups"] == []
+
+
+def test_key_points_route(control_client, case_state):
+    c = control_client
+    points = lambda shown: c.post("/api/case/points", json={"shown": shown})
+    assert points(True).status_code == 409  # 還沒發出提問
+    c.post("/api/case/ask")
+    assert points(True).json() == {"ok": True}
+    assert c.get("/api/state").json()["case"]["points"] == ["尿氯低"]
+    points(False)
+    assert c.get("/api/state").json()["case"]["points"] == []
